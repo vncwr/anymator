@@ -763,6 +763,49 @@ class TestAuthAdminAndVercel(unittest.TestCase):
         self.assertEqual(rebuilt.fields[0].key, "entry.1001")
         self.assertEqual([o.label for o in rebuilt.fields[0].options], ["Yes", "No"])
 
+        # Custom Next.js schema roundtrip must preserve form_kind & custom_meta (action_id, origin)
+        from gform.custom_nextjs import parse_custom_nextjs_survey
+
+        fake_html = "<html><head><title>Custom Survey RT</title></head></html>"
+        fake_chunk = (
+            'let s=(0,n.createServerReference)("deadbeef0123456789abcdef0123456789abcdef",n.callServer,void 0,n.findSourceMapURL,"submitSurvey"),'
+            'u=[{key:"yearLevel",number:5,label:"Year Level",options:["1st Year"]}],'
+            'm=[{value:4,label:"Always"}],'
+            'p=[{id:"s1",roman:"I",title:"Device Use",items:[{id:"1.1",text:"Laptop",risk:!0}]}];'
+        )
+        custom_schema = parse_custom_nextjs_survey(
+            "https://custom.example.org/",
+            "https://custom.example.org/",
+            fake_html,
+            fake_chunk,
+            "deadbeef0123456789abcdef0123456789abcdef",
+        )
+        custom_dict = custom_schema.to_dict()
+        self.assertEqual(custom_dict["custom_meta"]["action_id"], "deadbeef0123456789abcdef0123456789abcdef")
+        rebuilt_custom = FormSchema.from_dict(custom_dict)
+        self.assertEqual(rebuilt_custom.form_kind, "custom_nextjs_survey")
+        self.assertEqual(rebuilt_custom.custom_meta.get("action_id"), "deadbeef0123456789abcdef0123456789abcdef")
+        self.assertEqual(rebuilt_custom.custom_meta.get("origin"), "https://custom.example.org")
+
+        # Missing action_id must NOT trigger unnecessary AI answer repair
+        from gform.submitter import should_attempt_ai_repair
+
+        self.assertFalse(
+            should_attempt_ai_repair(
+                SubmissionResult(
+                    ok=False,
+                    status_code=0,
+                    message="Missing Next.js Server Action ID for custom survey.",
+                    errors=["Missing action_id in schema.custom_meta."],
+                )
+            )
+        )
+        self.assertTrue(
+            should_attempt_ai_repair(
+                SubmissionResult(ok=False, status_code=200, message="Invalid", errors=["Required question"])
+            )
+        )
+
         # Client-supplied cached schema pointing to loopback must be rejected (400)
         evil_schema = schema.to_dict()
         evil_schema["post_url"] = "http://127.0.0.1:8080/steal"

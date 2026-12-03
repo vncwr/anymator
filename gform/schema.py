@@ -193,6 +193,7 @@ class FormSchema:
             "pages": [p.to_dict() for p in self.pages],
             "fields": [f.to_dict() for f in self.fields],
             "form_kind": self.form_kind,
+            "custom_meta": dict(self.custom_meta),
             "field_count": len(self.fields),
             "page_count": len(self.pages),
             "blockers": list(self.blockers),

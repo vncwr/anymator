@@ -325,3 +325,14 @@ def submit_form_payload(
             message=f"Network error during submission: {exc}",
             errors=[str(exc)],
         )
+
+
+def should_attempt_ai_repair(res: SubmissionResult) -> bool:
+    """Return True only when a rejection reflects answer validation rather than transport or action-ID config errors."""
+    if res.ok or res.blocked or not res.errors:
+        return False
+    if res.status_code <= 0 or res.status_code >= 500:
+        return False
+    if "x-nextjs-action-not-found: 1" in res.errors or "Missing action_id in schema.custom_meta." in res.errors:
+        return False
+    return True

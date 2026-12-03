@@ -23,7 +23,7 @@ from gform.ai_engine import (
 )
 from gform.parser import FormParseError, fetch_and_parse_form
 from gform.schema import FormSchema
-from gform.submitter import submit_form_payload
+from gform.submitter import should_attempt_ai_repair, submit_form_payload
 from gform.validator import build_submission_payload
 
 
@@ -407,7 +407,7 @@ class JobManager:
                                 fresh_session=True,
                             )
 
-                            if not sub_res.ok and not sub_res.blocked and sub_res.errors and not _should_abort():
+                            if should_attempt_ai_repair(sub_res) and not _should_abort():
                                 job.emit(
                                     "log",
                                     {

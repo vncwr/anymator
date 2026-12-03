@@ -32,7 +32,7 @@ from gform.parser import FormParseError, _is_disallowed_private_host, fetch_and_
 from gform.runner import JobManager, export_records_csv
 from gform.schema import FormSchema
 from gform.storage import SQLStore
-from gform.submitter import submit_form_payload
+from gform.submitter import should_attempt_ai_repair, submit_form_payload
 from gform.validator import build_submission_payload
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -138,7 +138,8 @@ def _require_admin() -> tuple[Response, int] | None:
 
 def _validate_client_schema(schema: FormSchema) -> None:
     """Prevent SSRF when a client supplies cached FormSchema JSON to /api/run-chunk."""
-    for u in (schema.view_url, schema.post_url):
+    origin = str(schema.custom_meta.get("origin") or "").strip() if isinstance(schema.custom_meta, dict) else ""
+    for u in (schema.view_url, schema.post_url, origin):
         if not u:
             continue
         parsed = urlparse(u)
@@ -431,6 +432,8 @@ def api_run_chunk() -> tuple[Response, int] | Response:
         if schema_dict:
             schema = FormSchema.from_dict(schema_dict)
             _validate_client_schema(schema)
+            if schema.form_kind == "custom_nextjs_survey" and not schema.custom_meta.get("action_id") and raw_url:
+                schema, _ = fetch_and_parse_form(raw_url)
         else:
             schema, _ = fetch_and_parse_form(raw_url)
     except FormParseError as exc:
@@ -538,7 +541,7 @@ def api_run_chunk() -> tuple[Response, int] | Response:
             continue
 
         sub_res = submit_form_payload(schema, tuples, fresh_session=True)
-        if not sub_res.ok and not sub_res.blocked and sub_res.errors:
+        if should_attempt_ai_repair(sub_res):
             try:
                 repaired = repair_answers_with_ai(
                     schema=schema,
