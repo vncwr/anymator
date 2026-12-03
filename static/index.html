@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GForm Automator</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-title">GForm Automator</span>
+      </div>
+      <div class="topbar-meta">
+        <span id="authHeaderPill" class="pill">Locked</span>
+        <a href="/admin" class="nav-link">Admin</a>
+        <button type="button" id="themeToggleBtn" class="nav-link">Light</button>
+        <span id="healthBadge" class="status-tag">
+          <span class="dot"></span>
+          <span class="status-text">Connecting</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar">
+        <section class="panel">
+          <div id="accessBox" class="auth-box">
+            <div class="label-row">
+              <label for="accessKeyInput">Access Key</label>
+              <button type="button" id="toggleKeyReqBtn" class="link-btn">Generate key</button>
+            </div>
+            <div class="auth-inline">
+              <input id="accessKeyInput" type="password" placeholder="gf_live_...">
+              <button type="button" id="verifyKeyBtn" class="btn btn-xs btn-ghost">Verify</button>
+            </div>
+
+            <div id="requestKeyDrawer" class="stack hidden" style="gap:6px;padding-top:4px;border-top:1px solid var(--border)">
+              <div class="auth-inline">
+                <input id="requestKeyLabel" type="text" placeholder="Your name / note (e.g. Vince BSCS)">
+                <button type="button" id="requestKeyBtn" class="btn btn-xs btn-primary">Request</button>
+              </div>
+              <div id="generatedKeyBox" class="inline-note is-warn hidden"></div>
+            </div>
+
+            <div id="keyStatusBanner" class="micro-note">Enter an authorized key or request one for admin approval.</div>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="formUrls">Form URLs</label>
+              <span class="muted-note">One per line</span>
+            </div>
+            <textarea
+              id="formUrls"
+              rows="2"
+              placeholder="https://docs.google.com/forms/d/e/.../viewform or custom Next.js survey URL"
+            ></textarea>
+          </div>
+
+          <div class="row-inline">
+            <div class="field compact">
+              <label for="runsPerForm">Runs (N)</label>
+              <input id="runsPerForm" type="number" min="1" max="500" value="5">
+            </div>
+            <div class="field compact">
+              <label for="concurrency">Workers</label>
+              <input id="concurrency" type="number" min="1" max="8" value="1" title="Parallel worker threads (1-8)">
+            </div>
+            <label class="toggle-check" for="dryRunToggle">
+              <input id="dryRunToggle" type="checkbox">
+              <span>Dry run</span>
+            </label>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="userInput">Context &amp; Instructions</label>
+              <div class="preset-links">
+                <button type="button" class="text-chip" data-preset="student">Students</button>
+                <button type="button" class="text-chip" data-preset="positive">Positive</button>
+                <button type="button" class="text-chip" data-preset="balanced">Balanced</button>
+                <button type="button" class="text-chip" data-preset="qa">QA</button>
+              </div>
+            </div>
+            <textarea
+              id="userInput"
+              rows="3"
+              placeholder="Describe the target persona, tone, constraints, or topic..."
+            ></textarea>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="aiProvider">AI Model</label>
+              <button type="button" id="testAiBtn" class="link-btn">Test connection</button>
+            </div>
+            <select id="aiProvider"></select>
+            <p id="providerDesc" class="micro-note"></p>
+          </div>
+
+          <div id="providerExtraGroup" class="subgrid hidden">
+            <div class="field">
+              <label for="aiModel">Model</label>
+              <input id="aiModel" type="text" list="ollamaModelsList" placeholder="auto">
+              <datalist id="ollamaModelsList"></datalist>
+            </div>
+            <div id="apiKeyGroup" class="field">
+              <label for="aiApiKey">API Key</label>
+              <input id="aiApiKey" type="password" placeholder="Optional">
+            </div>
+          </div>
+
+          <div id="baseUrlGroup" class="field hidden">
+            <label for="aiBaseUrl">Base URL</label>
+            <input id="aiBaseUrl" type="text" placeholder="http://localhost:11434">
+          </div>
+
+          <div id="apiPoolGroup" class="pool-group hidden">
+            <div class="label-row">
+              <label>API Pool</label>
+              <div class="preset-links">
+                <button type="button" id="addPoolApiBtn" class="text-chip">+ Add API</button>
+              </div>
+            </div>
+            <div id="poolRows" class="pool-list"></div>
+          </div>
+
+          <div id="aiTestResult" class="inline-note hidden"></div>
+
+          <details class="advanced-box">
+            <summary>Advanced options</summary>
+            <div class="advanced-body">
+              <div class="subgrid">
+                <div class="field">
+                  <label for="diversityMode">Diversity</label>
+                  <select id="diversityMode">
+                    <option value="varied" selected>Varied personas</option>
+                    <option value="consistent">Single persona</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="batchSize">Batch / AI call</label>
+                  <input id="batchSize" type="number" min="1" max="8" value="4">
+                </div>
+              </div>
+              <div class="subgrid">
+                <div class="field">
+                  <label for="delaySeconds">Delay (s)</label>
+                  <input id="delaySeconds" type="number" min="0" max="120" step="0.5" value="1.5">
+                </div>
+                <div class="field">
+                  <label for="jitterSeconds">Jitter (s)</label>
+                  <input id="jitterSeconds" type="number" min="0" max="30" step="0.5" value="0.8">
+                </div>
+              </div>
+              <label class="toggle-check subtle" for="allowFallbackToggle">
+                <input id="allowFallbackToggle" type="checkbox">
+                <span>Allow offline heuristic fallback if free AI fails</span>
+              </label>
+            </div>
+          </details>
+
+          <div class="actions">
+            <div class="actions-secondary">
+              <button type="button" id="inspectBtn" class="btn btn-ghost">Inspect</button>
+              <button type="button" id="previewBtn" class="btn btn-ghost">Preview AI</button>
+            </div>
+            <button type="button" id="startBtn" class="btn btn-primary">Run Automation</button>
+            <button type="button" id="stopBtn" class="btn btn-danger hidden">Stop Job</button>
+          </div>
+        </section>
+      </aside>
+
+      <section class="content">
+        <div class="tabbar">
+          <button type="button" class="tab-btn active" data-tab="inspector">Schema &amp; Overrides</button>
+          <button type="button" class="tab-btn" data-tab="preview">AI Preview</button>
+          <button type="button" class="tab-btn" data-tab="runner">Runs &amp; Logs</button>
+        </div>
+
+        <div id="tab-inspector" class="tab-pane active">
+          <div id="inspectorEmpty" class="empty-note">
+            Verify an authorized key, enter a Google Form or Next.js survey URL, and click <strong>Inspect</strong>.
+          </div>
+          <div id="inspectorContent" class="stack"></div>
+        </div>
+
+        <div id="tab-preview" class="tab-pane">
+          <div id="previewEmpty" class="empty-note">
+            Click <strong>Preview AI</strong> to generate sample answers and inspect the exact submission payload before running.
+          </div>
+          <div id="previewContent" class="stack"></div>
+        </div>
+
+        <div id="tab-runner" class="tab-pane">
+          <div class="metrics">
+            <div class="metric">
+              <span class="metric-label">Status</span>
+              <span id="jobStatus" class="metric-val">Idle</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Progress</span>
+              <span id="jobProgressText" class="metric-val">0 / 0</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Succeeded</span>
+              <span id="jobSuccessCount" class="metric-val is-ok">0</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Failed</span>
+              <span id="jobFailCount" class="metric-val is-err">0</span>
+            </div>
+            <div class="metric-actions">
+              <button type="button" id="exportJsonBtn" class="btn btn-xs btn-ghost" disabled>JSON</button>
+              <button type="button" id="exportCsvBtn" class="btn btn-xs btn-ghost" disabled>CSV</button>
+            </div>
+          </div>
+
+          <div class="progress-bar">
+            <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-label">Activity</div>
+            <div id="liveLog" class="log-box"></div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-label">Responses</div>
+            <div id="runRecords" class="stack"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

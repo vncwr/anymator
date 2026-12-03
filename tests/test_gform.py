@@ -1,0 +1,841 @@
+"""Unit and Flask API tests for GForm AI Automator."""
+
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Ensure importing app during tests never creates or touches ./data/automator.db
+_TEST_TMP_DIR = tempfile.TemporaryDirectory(prefix="gform_test_")
+atexit.register(_TEST_TMP_DIR.cleanup)
+os.environ.setdefault("GFORM_DB_PATH", str(Path(_TEST_TMP_DIR.name) / "import_boot.db"))
+
+import app as web_app
+from gform.auth import AuthManager
+from gform.storage import SQLStore
+from gform.ai_engine import (
+    AIConfig,
+    AIGenerationResult,
+    AIProviderError,
+    APIProfile,
+    _POOL_COOLDOWNS,
+    _normalize_batch_response,
+    _parse_retry_after,
+    extract_json_payload,
+    generate_answer_batch,
+)
+from gform.parser import (
+    FormParseError,
+    extract_fb_public_load_data,
+    fetch_and_parse_form,
+    normalize_form_url,
+    parse_form_html,
+)
+from gform.schema import EmailMode, FormSchema, RawItemType
+from gform.submitter import SubmissionResult, verify_submission_response
+from gform.validator import abbreviate_program_name, build_submission_payload
+
+
+def _wrap_fb_html(data: list, hidden_extra: str = "") -> str:
+    blob = json.dumps(data, ensure_ascii=False)
+    return (
+        "<html><body><form action='https://docs.google.com/forms/d/e/test/formResponse'>"
+        "<input type='hidden' name='fvv' value='1'>"
+        "<input type='hidden' name='fbzx' value='-9988776655'>"
+        "<input type='hidden' name='partialResponse' value='[null,null,\"-9988776655\"]'>"
+        f"{hidden_extra}"
+        f"<script>var FB_PUBLIC_LOAD_DATA_ = {blob};</script>"
+        "</form></body></html>"
+    )
+
+
+def _use_isolated_auth(testcase: unittest.TestCase, admin_password: str = "test-admin-pass") -> tuple[str, SQLStore, AuthManager]:
+    """Bind web_app to a fresh temporary SQLite DB and admin password for one test."""
+    tmp_dir = tempfile.TemporaryDirectory(prefix="gform_auth_")
+    db_file = str(Path(tmp_dir.name) / "test.db")
+    orig_store = web_app.sql_store
+    orig_auth = web_app.auth_manager
+
+    env_patch = patch.dict(
+        os.environ,
+        {
+            "GFORM_DB_PATH": db_file,
+            "GFORM_ADMIN_PASSWORD": admin_password,
+            "GFORM_ADMIN_SECRET": "test-cookie-secret",
+            "TURSO_DATABASE_URL": "",
+            "TURSO_AUTH_TOKEN": "",
+            "VERCEL": "",
+        },
+        clear=False,
+    )
+    env_patch.start()
+    store = SQLStore()
+    auth = AuthManager(store)
+    web_app.sql_store = store
+    web_app.auth_manager = auth
+
+    def _cleanup() -> None:
+        web_app.sql_store = orig_store
+        web_app.auth_manager = orig_auth
+        env_patch.stop()
+        tmp_dir.cleanup()
+
+    testcase.addCleanup(_cleanup)
+
+    raw_key, rec = auth.request_new_key(label="Test Active Key", client_ip="127.0.0.1", user_agent="unittest")
+    auth.update_key(rec.key_id, status="active", max_ips=0, max_runs=0)
+    return raw_key, store, auth
+
+
+class TestParserAndSchema(unittest.TestCase):
+    def test_program_abbreviation(self) -> None:
+        self.assertEqual(abbreviate_program_name("BS Computer Science"), "BSCS")
+        self.assertEqual(abbreviate_program_name("Bachelor of Science in Information Technology"), "BSIT")
+        self.assertEqual(abbreviate_program_name("Computer Engineering"), "BSCpE")
+        self.assertEqual(abbreviate_program_name("BSCS"), "BSCS")
+        self.assertEqual(abbreviate_program_name("Bachelor of Science in Marine Biology"), "BSMB")
+
+    def test_url_normalization_and_prefill(self) -> None:
+        url, prefills = normalize_form_url(
+            "docs.google.com/forms/d/e/1FAIpQLTest/edit?entry.111=Alice&emailAddress=a@b.com"
+        )
+        self.assertEqual(
+            url,
+            "https://docs.google.com/forms/d/e/1FAIpQLTest/viewform?entry.111=Alice&emailAddress=a@b.com",
+        )
+        self.assertEqual(prefills["entry.111"], ["Alice"])
+        self.assertEqual(prefills["emailAddress"], ["a@b.com"])
+
+        short_url, _ = normalize_form_url("https://forms.gle/abc123")
+        self.assertEqual(short_url, "https://forms.gle/abc123")
+
+        with self.assertRaises(FormParseError):
+            normalize_form_url("https://127.0.0.1:8080/admin")
+
+        custom_url, _ = normalize_form_url("https://form.vincewarrenpradas.tech/")
+        self.assertEqual(custom_url, "https://form.vincewarrenpradas.tech/")
+
+    def test_extract_handles_semicolon_bracket_inside_string(self) -> None:
+        payload = [None, [None, [[1, "Desc with ];</script> trap", None, 0, [[101, None, 1]]]], None, None, None, None, None, None, "Trap Form"]]
+        html = _wrap_fb_html(payload)
+        parsed = extract_fb_public_load_data(html)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[1][8], "Trap Form")
+
+    def test_all_field_types_and_branching(self) -> None:
+        # Multi-section schema:
+        # Page 0: Email (mode 3), Short text (number between 10..20), Radio branching (Opt A -> sec 200, Opt B -> submit -2)
+        # Page 1 (sec 100): Paragraph, Checkboxes (with Other & min 2), Scale, Rating (18), MC Grid, Checkbox Grid, Date (no year + time), Duration
+        # Page 2 (sec 200): Dropdown -> default submit (-2)
+        raw_items = [
+            [10, "Age", "Enter 10-20", 0, [[1001, None, 1, None, [[1, 7, ["10", "20"], "Must be 10..20"]]]]],
+            [11, "Route", None, 2, [[1002, [["Go P3", None, 200, None, 0], ["Finish Now", None, -3, None, 0], ["", None, None, None, 1]], 1]]],
+            [100, "Section Two", "Details", 8, None, -2],
+            [12, "Info Banner", "Read carefully", 6, None],
+            [13, "Bio", None, 1, [[1003, None, 0]]],
+            [14, "Tools", None, 4, [[1004, [["Python", None, None, None, 0], ["Rust", None, None, None, 0], ["", None, None, None, 1]], 1, None, [[7, 200, ["2"]]]]]],
+            [15, "Scale", None, 5, [[1005, [["1"], ["2"], ["3"], ["4"], ["5"]], 1, ["Low", "High"]]]],
+            [16, "Stars", None, 18, [[1006, 5, 1]]],
+            [17, "Grid Radio", None, 7, [[1007, [["Yes"], ["No"]], 1, ["Row1"], None, None, None, None, None, None, None, [0]]]],
+            [18, "Grid Check", None, 7, [[1008, [["Mon"], ["Tue"]], 1, ["RowA"], None, None, None, None, None, None, None, [1]]]],
+            [19, "Event Date", None, 9, [[1009, None, 1, None, None, None, None, [1, 0]]]],
+            [20, "Duration", None, 10, [[1010, None, 1, None, None, None, [1]]]],
+            [200, "Section Three", "Final", 8, None, -3],
+            [21, "Choice", None, 3, [[1011, [["Alpha", None, None, None, 0]], 1]]],
+        ]
+        data = [None, ["Main Desc", raw_items, None, None, None, None, None, None, None, None, [None, None, None, 2, None, None, 3]], None, "All Types"]
+        html = _wrap_fb_html(data)
+        schema = parse_form_html("https://docs.google.com/forms/d/e/x/viewform", "https://docs.google.com/forms/d/e/x/viewform", html)
+
+        self.assertEqual(schema.title, "All Types")
+        self.assertEqual(schema.email_mode, EmailMode.RESPONDER_INPUT)
+        self.assertEqual(len(schema.pages), 3)
+        self.assertFalse(schema.is_blocked)
+
+        # Check Page 0->2 branching when selecting "Go P3"
+        answers_branch_p3 = {
+            "emailAddress": "dev@example.com",
+            "entry.1001": "99",  # intentionally out of 10..20 to test repair
+            "entry.1002": "Go P3",
+            "entry.1003": "Should NOT appear because P2 is skipped",
+            "entry.1011": "alpha",  # case mismatch normalized to Alpha
+        }
+        tuples, readable, visited = build_submission_payload(schema, answers_branch_p3)
+        self.assertEqual(visited, [0, 2])
+        kv = dict(tuples)
+        self.assertEqual(kv["pageHistory"], "0,2")
+        self.assertIn("entry.1011", kv)
+        self.assertEqual(kv["entry.1011"], "Alpha")
+        self.assertNotIn("entry.1003", kv)
+        self.assertTrue(10 <= int(kv["entry.1001"]) <= 20)
+
+        # Check immediate submit branch when selecting "Finish Now"
+        _, _, visited_early = build_submission_payload(schema, {"emailAddress": "a@b.com", "entry.1001": "15", "entry.1002": "Finish Now"})
+        self.assertEqual(visited_early, [0])
+
+        # Check Page 1 full encoding (Other option, checkbox min-2, grid checkbox, date no year + time, duration)
+        schema.pages[0].fields[2].options[0].next_page_index = 1
+        tuples_p1, _, visited_p1 = build_submission_payload(
+            schema,
+            {
+                "emailAddress": "a@b.com",
+                "entry.1001": "12",
+                "entry.1002": "Go P3",
+                "entry.1004": ["Python", "Zig"],  # Zig triggers __other_option__
+                "entry.1005": "4",
+                "entry.1006": "5",
+                "entry.1007": "Yes",
+                "entry.1008": ["Mon", "Tue"],
+                "entry.1009": "07-19 16:45",
+                "entry.1010": "02:35:10",
+                "entry.1011": "Alpha",
+            },
+        )
+        self.assertEqual(visited_p1, [0, 1, 2])
+        # Verify urlencode preserves duplicate keys for multi-value checkboxes and httpx sends clean form body
+        encoded = urlencode(tuples_p1).encode("utf-8")
+        req = httpx.Request(
+            "POST",
+            schema.post_url,
+            content=encoded,
+            headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
+        )
+        body = req.read().decode("utf-8")
+        self.assertIn("entry.1004=Python", body)
+        self.assertIn("entry.1004=__other_option__", body)
+        self.assertIn("entry.1004.other_option_response=Zig", body)
+        self.assertIn("entry.1008=Mon", body)
+        self.assertIn("entry.1008=Tue", body)
+        self.assertIn("entry.1009_month=07", body)
+        self.assertNotIn("entry.1009_year", body)
+        self.assertIn("entry.1009_hour=16", body)
+        self.assertIn("entry.1010_second=10", body)
+
+    def test_blocker_detection(self) -> None:
+        # Required File Upload (type 13) + Verified email (mode 2)
+        data = [None, [None, [[1, "Upload CV", None, 13, [[555, None, 1]]]], None, None, None, None, None, None, "Gated", None, [None, None, None, 2, None, None, 2]]]
+        html = _wrap_fb_html(data)
+        schema = parse_form_html("https://docs.google.com/forms/d/e/x/viewform", "https://docs.google.com/forms/d/e/x/viewform", html)
+        self.assertTrue(schema.is_blocked)
+        self.assertEqual(len(schema.blockers), 2)
+
+        # Sign-in redirect
+        signin_schema = parse_form_html("https://forms.gle/x", "https://accounts.google.com/v3/signin", "<html>Sign in</html>")
+        self.assertTrue(signin_schema.is_blocked)
+
+    def test_submission_verifier(self) -> None:
+        ok_res = verify_submission_response(200, "https://docs.google.com/forms/d/e/x/formResponse", "<div>Your response has been recorded.</div>")
+        self.assertTrue(ok_res.ok)
+
+        alert_res = verify_submission_response(200, "https://docs.google.com/forms/d/e/x/formResponse", "<div role='alert'>This is a required question</div>")
+        self.assertFalse(alert_res.ok)
+        self.assertEqual(alert_res.errors, ["This is a required question"])
+
+        rerender_res = verify_submission_response(
+            200,
+            "https://docs.google.com/forms/d/e/x/formResponse",
+            "<html><body><form action='/formResponse'><input type='hidden' name='pageHistory' value='0'><div role='listitem'>Question 1</div></form><script>var FB_PUBLIC_LOAD_DATA_ = [];</script></body></html>",
+            expected_confirmation="Thank you very much.",
+        )
+        self.assertFalse(rerender_res.ok)
+
+        # Confirmation page that still embeds FB_PUBLIC_LOAD_DATA_ in <script> and uses custom confirmation text
+        custom_ok = verify_submission_response(
+            200,
+            "https://docs.google.com/forms/d/e/x/formResponse",
+            "<html><body><div>Thank you very much for your time and cooperation.</div><script>var FB_PUBLIC_LOAD_DATA_ = [null,[null,null,['Thank you very much for your time and cooperation.',0]]];</script></body></html>",
+            expected_confirmation="Thank you very much for your time and cooperation.",
+        )
+        self.assertTrue(custom_ok.ok)
+
+        # Ensure custom confirmation inside <script> does NOT fool verifier when active form re-renders
+        script_trap_rerender = verify_submission_response(
+            200,
+            "https://docs.google.com/forms/d/e/x/formResponse",
+            "<html><body><form action='/formResponse'><input type='hidden' name='pageHistory' value='0'></form><script>var FB_PUBLIC_LOAD_DATA_ = [null,[null,null,['Thank you very much for your time and cooperation.',0]]];</script></body></html>",
+            expected_confirmation="Thank you very much for your time and cooperation.",
+        )
+        self.assertFalse(script_trap_rerender.ok)
+
+        cap_res = verify_submission_response(200, "https://docs.google.com/forms/d/e/x/formResponse", "<div class='g-recaptcha'></div>")
+        self.assertTrue(cap_res.blocked and cap_res.captcha_detected)
+
+    def test_submit_form_payload_encodes_multivalue_and_refreshes_fbzx(self) -> None:
+        from gform.submitter import submit_form_payload
+
+        captured: list[tuple[str, str, bytes, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(
+                (
+                    request.method,
+                    str(request.url),
+                    request.read(),
+                    request.headers.get("Content-Type", ""),
+                )
+            )
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    text='<input type="hidden" name="fbzx" value="fresh-token-999"><input type="hidden" name="partialResponse" value="[null,null,&quot;fresh-token-999&quot;]">',
+                )
+            return httpx.Response(200, text="<div>Your response has been recorded.</div>")
+
+        data = [None, [None, [[1, "Items", None, 4, [[4001, [["A", None, None, None, 0], ["B", None, None, None, 0]], 1]]]], None, None, None, None, None, None, "Multi"]]
+        schema = parse_form_html("https://docs.google.com/forms/d/e/x/viewform", "https://docs.google.com/forms/d/e/x/viewform", _wrap_fb_html(data))
+        tuples, _, _ = build_submission_payload(schema, {"entry.4001": ["A", "B"]})
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        with patch("gform.submitter.httpx.Client", side_effect=fake_client):
+            res = submit_form_payload(schema, tuples, fresh_session=True)
+
+        self.assertTrue(res.ok)
+        self.assertEqual(len(captured), 2)
+        post_method, post_url, post_body, content_type = captured[1]
+        self.assertEqual(post_method, "POST")
+        self.assertEqual(post_url, "https://docs.google.com/forms/d/e/x/formResponse")
+        self.assertIn("application/x-www-form-urlencoded", content_type)
+        decoded = post_body.decode("utf-8")
+        self.assertIn("entry.4001=A&entry.4001=B", decoded)
+        self.assertIn("fbzx=fresh-token-999", decoded)
+
+
+class TestAIEngineHelpers(unittest.TestCase):
+    def test_json_extraction_and_key_normalization(self) -> None:
+        raw = 'Sure! Here is the JSON:\n```json\n{"responses": [{"1001": "15", "Email Address": "a@b.com"}]}\n```'
+        parsed = extract_json_payload(raw)
+        data = [None, [None, [[1, "Age", None, 0, [[1001, None, 1]]]], None, None, None, None, None, None, "F", None, [None, None, None, 2, None, None, 3]]]
+        schema = parse_form_html("https://docs.google.com/forms/d/e/x/viewform", "https://docs.google.com/forms/d/e/x/viewform", _wrap_fb_html(data))
+        rows = _normalize_batch_response(parsed, 2, schema.fields)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["entry.1001"], "15")
+        self.assertEqual(rows[0]["emailAddress"], "a@b.com")
+
+    def test_truncated_json_array_recovery_and_alias_mapping(self) -> None:
+        truncated = '[\n  {"f0": "21", "f1": "a@b.com"},\n  {"f0": "22", "f1": "tru'
+        parsed = extract_json_payload(truncated)
+        self.assertIsInstance(parsed, list)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["f0"], "21")
+
+        data = [None, [None, [[1, "Age", None, 0, [[1001, None, 1]]]], None, None, None, None, None, None, "F", None, [None, None, None, 2, None, None, 3]]]
+        schema = parse_form_html("https://docs.google.com/forms/d/e/x/viewform", "https://docs.google.com/forms/d/e/x/viewform", _wrap_fb_html(data))
+        rows = _normalize_batch_response(parsed, 1, schema.fields, alias_to_key={"f0": "emailAddress", "f1": "entry.1001"})
+        self.assertEqual(rows[0]["emailAddress"], "21")
+        self.assertEqual(rows[0]["entry.1001"], "a@b.com")
+
+    def test_retry_after_parsing_and_429_backoff(self) -> None:
+        resp_hdr = httpx.Response(429, headers={"retry-after": "3.5"}, text="{}")
+        self.assertAlmostEqual(_parse_retry_after(resp_hdr, "{}"), 4.0)
+
+        resp_msg = httpx.Response(429, text='{"error":{"message":"Please try again in 750ms."}}')
+        self.assertAlmostEqual(_parse_retry_after(resp_msg, resp_msg.text), 1.25)
+
+        data = [None, [None, [[1, "Rating", None, 2, [[1001, [["10 - Top", None, None, None, 0], ["1 - Low", None, None, None, 0]], 1]]]], None, None, None, None, None, None, "F"]]
+        schema = parse_form_html("https://docs.google.com/forms/d/e/x/viewform", "https://docs.google.com/forms/d/e/x/viewform", _wrap_fb_html(data))
+
+        calls = 0
+
+        def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise AIProviderError("rate limited", retry_after=1.5, rate_limited=True)
+            return '{"f0": "1"}', "groq", "llama-3.1-8b-instant"
+
+        sleeps: list[float] = []
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke), patch(
+            "gform.ai_engine._sleep_cooperative", side_effect=lambda s, _: sleeps.append(s)
+        ):
+            res = generate_answer_batch(
+                schema,
+                "Test",
+                1,
+                AIConfig(provider="groq", api_key="gsk_test", model="llama-3.1-8b-instant"),
+            )
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [1.5])
+        tuples, readable, _ = build_submission_payload(schema, res.answers_list[0])
+        self.assertEqual(dict(tuples)["entry.1001"], "1 - Low")
+        self.assertEqual(readable["Rating"], "1 - Low")
+
+    def test_multi_api_pool_failover_on_429(self) -> None:
+        _POOL_COOLDOWNS.clear()
+        data = [None, [None, [[1, "Name", None, 0, [[1001, None, 1]]]], None, None, None, None, None, None, "F"]]
+        schema = parse_form_html("https://docs.google.com/forms/d/e/x/viewform", "https://docs.google.com/forms/d/e/x/viewform", _wrap_fb_html(data))
+
+        pool = [
+            APIProfile(provider="groq", model="m1", api_key="k1", enabled=True),
+            APIProfile(provider="gemini", model="m2", api_key="k2", enabled=True),
+        ]
+        seen: list[str] = []
+
+        def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            seen.append(f"{provider_id}:{cfg.model}")
+            if provider_id == "groq":
+                raise AIProviderError("429 OTPM", retry_after=20.0, rate_limited=True)
+            return '{"f0": "Alice"}', provider_id, cfg.model
+
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke):
+            res1 = generate_answer_batch(
+                schema, "Students", 1, AIConfig(provider="pool", api_pool=pool)
+            )
+            res2 = generate_answer_batch(
+                schema, "Students", 1, AIConfig(provider="pool", api_pool=pool)
+            )
+
+        self.assertEqual(res1.provider_used, "gemini")
+        self.assertEqual(res2.provider_used, "gemini")
+        # Second call skips groq directly because groq:m1 is in cooldown
+        self.assertEqual(seen.count("groq:m1"), 1)
+
+    def test_parallel_workers_runner_and_api(self) -> None:
+        import threading
+
+        active_key, _, _ = _use_isolated_auth(self)
+        headers = {"X-Access-Key": active_key}
+        client = web_app.app.test_client()
+        sample_data = [None, [None, [[1, "Name", None, 0, [[111, None, 1]]]], None, None, None, None, None, None, "Parallel Mock"]]
+        mock_schema = parse_form_html("https://docs.google.com/forms/d/e/mockp/viewform", "https://docs.google.com/forms/d/e/mockp/viewform", _wrap_fb_html(sample_data))
+
+        seen_threads: set[int] = set()
+        lock = threading.Lock()
+
+        def fake_batch(schema, user_input, count, config, overrides=None, start_run_index=1, status_cb=None, stop_check=None):
+            with lock:
+                seen_threads.add(threading.get_ident())
+            time.sleep(0.08)
+            return AIGenerationResult(
+                answers_list=[{"entry.111": f"User {start_run_index + i}"} for i in range(count)],
+                provider_used="pool",
+                model_used="mock",
+                is_ai=True,
+            )
+
+        with patch("gform.runner.fetch_and_parse_form", return_value=(mock_schema, httpx.Cookies())), patch(
+            "gform.runner.generate_answer_batch", side_effect=fake_batch
+        ):
+            res = client.post(
+                "/api/jobs",
+                headers=headers,
+                json={
+                    "urls": ["https://docs.google.com/forms/d/e/mockp/viewform"],
+                    "runs_per_form": 6,
+                    "concurrency": 3,
+                    "dry_run": True,
+                    "user_input": "Parallel test",
+                    "ai": {
+                        "provider": "pool",
+                        "batch_size": 2,
+                        "api_pool": [
+                            {"provider": "groq", "model": "llama-3.1-8b-instant", "api_key": "k1", "enabled": True},
+                            {"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "k2", "enabled": True},
+                        ],
+                    },
+                },
+            )
+            self.assertEqual(res.status_code, 201)
+            job_id = res.get_json()["job_id"]
+
+            summary = None
+            for _ in range(60):
+                jr = client.get(f"/api/jobs/{job_id}", headers=headers).get_json()["summary"]
+                if jr["status"] == "completed":
+                    summary = jr
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["concurrency"], 3)
+            self.assertEqual(summary["success_count"], 6)
+            self.assertEqual([r["run_index"] for r in summary["records"]], [1, 2, 3, 4, 5, 6])
+            self.assertGreaterEqual(len(seen_threads), 2)
+
+
+class TestWebAPIAndLiveForms(unittest.TestCase):
+    def test_flask_api_dry_run_job_and_export(self) -> None:
+        active_key, _, _ = _use_isolated_auth(self)
+        headers = {"X-Access-Key": active_key}
+        client = web_app.app.test_client()
+        h = client.get("/api/health")
+        self.assertEqual(h.status_code, 200)
+        self.assertTrue(h.get_json()["ok"])
+
+        sample_data = [None, [None, [[1, "Name", None, 0, [[111, None, 1]]], [2, "Mood", None, 2, [[222, [["Good", None, None, None, 0], ["Great", None, None, None, 0]], 1]]]], None, None, None, None, None, None, "Mock Survey"]]
+        mock_html = _wrap_fb_html(sample_data)
+        mock_schema = parse_form_html("https://docs.google.com/forms/d/e/mock/viewform", "https://docs.google.com/forms/d/e/mock/viewform", mock_html)
+
+        with patch("gform.runner.fetch_and_parse_form", return_value=(mock_schema, httpx.Cookies())), patch(
+            "gform.runner.generate_answer_batch",
+            return_value=AIGenerationResult(
+                answers_list=[
+                    {"entry.111": "Alex", "entry.222": "Good"},
+                    {"entry.111": "Sam", "entry.222": "Great"},
+                ],
+                provider_used="mock_ai",
+                model_used="mock-model",
+                is_ai=True,
+            ),
+        ):
+            res = client.post(
+                "/api/jobs",
+                headers=headers,
+                json={
+                    "urls": ["https://docs.google.com/forms/d/e/mock/viewform"],
+                    "runs_per_form": 2,
+                    "dry_run": True,
+                    "user_input": "Test users",
+                    "ai": {"provider": "auto"},
+                },
+            )
+            self.assertEqual(res.status_code, 201)
+            job_id = res.get_json()["job_id"]
+
+            summary = None
+            for _ in range(40):
+                jr = client.get(f"/api/jobs/{job_id}", headers=headers).get_json()["summary"]
+                if jr["status"] == "completed":
+                    summary = jr
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["success_count"], 2)
+            self.assertEqual(summary["records"][0]["readable_answers"]["Name"], "Alex")
+
+            csv_resp = client.get(f"/api/jobs/{job_id}/export?format=csv", headers=headers)
+            self.assertEqual(csv_resp.status_code, 200)
+            self.assertIn("Mock Survey", csv_resp.get_data(as_text=True))
+
+    def test_live_public_forms_readonly_inspect(self) -> None:
+        # Read-only GET /viewform check against the two public test forms (0 submissions sent)
+        urls = [
+            "https://docs.google.com/forms/d/e/1FAIpQLSdwcwvrOeBG200L0tCSUHc1MLebycACWIi3qw0UBK31GE26Yg/viewform",
+            "https://docs.google.com/forms/d/e/1FAIpQLSezUGYpq5iV9fUXymNoGzogcZgAqHuNBY-dOLR6LSDy2yub1g/viewform",
+        ]
+        for url in urls:
+            schema, _ = fetch_and_parse_form(url)
+            self.assertFalse(schema.is_blocked)
+            self.assertGreater(len(schema.fields), 3)
+            self.assertTrue(schema.post_url.endswith("/formResponse"))
+
+    def test_custom_nextjs_survey_parse_encode_and_submit(self) -> None:
+        from gform.custom_nextjs import parse_custom_nextjs_survey
+        from gform.submitter import submit_form_payload
+
+        fake_html = "<html><head><title>Custom Campus Survey</title><meta name='description' content='Desc'></head></html>"
+        fake_chunk = (
+            'let s=(0,n.createServerReference)("404a2f4e2fd7a5292c8cb4e9d76fe1a6d0558911f4",n.callServer,void 0,n.findSourceMapURL,"submitSurvey"),'
+            'u=[{key:"yearLevel",number:5,label:"Year Level",options:["1st Year","2nd Year"]}],'
+            'm=[{value:4,label:"Always"},{value:3,label:"Often"},{value:2,label:"Seldom"},{value:1,label:"Never"}],'
+            'p=[{id:"s1",roman:"I",title:"Device Use",items:[{id:"1.1",text:"I connect my laptop.",risk:!0}]}];'
+        )
+        schema = parse_custom_nextjs_survey(
+            "https://custom.example.org/",
+            "https://custom.example.org/",
+            fake_html,
+            fake_chunk,
+            "404a2f4e2fd7a5292c8cb4e9d76fe1a6d0558911f4",
+        )
+        self.assertEqual(schema.form_kind, "custom_nextjs_survey")
+        self.assertEqual(schema.custom_meta["action_id"], "404a2f4e2fd7a5292c8cb4e9d76fe1a6d0558911f4")
+
+        tuples, readable, visited = build_submission_payload(
+            schema,
+            {
+                "name": "",
+                "email": "student@example.com",
+                "age": "21",
+                "program": "Bachelor of Science in Computer Science",
+                "yearLevel": "2nd Year",
+                "rating:1.1": "4 - Always",
+                "comments": "Nice survey",
+            },
+        )
+        self.assertEqual(visited, [0, 1, 2])
+        self.assertEqual(readable["4. Program / Course"], "BSCS")
+
+        captured = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            captured.append((req.method, str(req.url), dict(req.headers), req.read().decode("utf-8")))
+            return httpx.Response(200, text='0:{"a":"$@1"}\n1:{"ok":true}\n')
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        with patch("gform.submitter.httpx.Client", side_effect=fake_client):
+            res = submit_form_payload(schema, tuples)
+
+        self.assertTrue(res.ok)
+        self.assertEqual(len(captured), 1)
+        method, post_url, hdrs, body_str = captured[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(post_url, "https://custom.example.org/")
+        self.assertEqual(hdrs.get("next-action"), "404a2f4e2fd7a5292c8cb4e9d76fe1a6d0558911f4")
+        sent_arr = json.loads(body_str)
+        self.assertEqual(sent_arr[0]["program"], "BSCS")
+        self.assertEqual(sent_arr[0]["age"], 21)
+        self.assertEqual(sent_arr[0]["ratings"]["1.1"], 4)
+
+    def test_live_custom_nextjs_site_readonly_inspect(self) -> None:
+        schema, _ = fetch_and_parse_form("https://form.vincewarrenpradas.tech/")
+        self.assertEqual(schema.form_kind, "custom_nextjs_survey")
+        self.assertEqual(len(schema.pages), 6)
+        self.assertEqual(len(schema.fields), 30)
+        self.assertTrue(schema.custom_meta.get("action_id"))
+
+
+class TestAuthAdminAndVercel(unittest.TestCase):
+    def test_key_lifecycle_ip_lock_quota_and_revocation(self) -> None:
+        _use_isolated_auth(self, admin_password="super-secret-admin")
+        client = web_app.app.test_client()
+
+        # 1. Missing key rejected on protected routes
+        r_missing = client.post("/api/inspect", json={"url": "https://docs.google.com/forms/d/e/x/viewform"})
+        self.assertEqual(r_missing.status_code, 401)
+        self.assertEqual(r_missing.get_json()["code"], "missing_key")
+
+        # 2. User generates self-service key -> starts pending and blocked until admin approves
+        r_req = client.post(
+            "/api/keys/request",
+            headers={"X-Vercel-Forwarded-For": "198.51.100.10", "User-Agent": "TestBrowser/1.0"},
+            json={"label": "Thesis Buyer 1"},
+        )
+        self.assertEqual(r_req.status_code, 201)
+        req_body = r_req.get_json()
+        raw_key = req_body["key"]
+        key_id = req_body["record"]["key_id"]
+        self.assertEqual(req_body["record"]["status"], "pending")
+        self.assertEqual(req_body["record"]["max_ips"], 1)
+
+        r_pending = client.post(
+            "/api/run-chunk",
+            headers={"X-Access-Key": raw_key, "X-Vercel-Forwarded-For": "198.51.100.10"},
+            json={"url": "https://docs.google.com/forms/d/e/x/viewform", "count": 1},
+        )
+        self.assertEqual(r_pending.status_code, 403)
+        self.assertEqual(r_pending.get_json()["code"], "pending_approval")
+
+        # 3. Admin login fails with wrong password, succeeds with real password
+        self.assertEqual(client.get("/api/admin/overview").status_code, 401)
+        self.assertEqual(client.post("/api/admin/login", json={"password": "wrong"}).status_code, 401)
+        r_login = client.post("/api/admin/login", json={"password": "super-secret-admin"})
+        self.assertEqual(r_login.status_code, 200)
+
+        r_over = client.get("/api/admin/overview")
+        self.assertEqual(r_over.status_code, 200)
+        self.assertEqual(r_over.get_json()["stats"]["pending_keys"], 1)
+
+        # Admin approves key with 1 IP limit and 3 max runs
+        r_patch = client.patch(
+            f"/api/admin/keys/{key_id}",
+            json={"status": "active", "max_ips": 1, "max_runs": 3, "admin_note": "Approved"},
+        )
+        self.assertEqual(r_patch.status_code, 200)
+        self.assertEqual(r_patch.get_json()["record"]["status"], "active")
+
+        # 4. Authorized stateless /api/run-chunk from IP1 succeeds and consumes quota
+        sample_data = [None, [None, [[1, "Name", None, 0, [[111, None, 1]]]], None, None, None, None, None, None, "Chunk Form"]]
+        mock_schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/mockc/viewform",
+            "https://docs.google.com/forms/d/e/mockc/viewform",
+            _wrap_fb_html(sample_data),
+        )
+        schema_dict = mock_schema.to_dict()
+
+        with patch(
+            "app.generate_answer_batch",
+            return_value=AIGenerationResult(
+                answers_list=[{"entry.111": "Run A"}, {"entry.111": "Run B"}],
+                provider_used="mock_ai",
+                model_used="mock-m",
+                is_ai=True,
+            ),
+        ), patch(
+            "app.submit_form_payload",
+            return_value=SubmissionResult(ok=True, status_code=200, blocked=False, message="Recorded", errors=[]),
+        ):
+            r_chunk = client.post(
+                "/api/run-chunk",
+                headers={"X-Access-Key": raw_key, "X-Vercel-Forwarded-For": "198.51.100.10"},
+                json={
+                    "schema": schema_dict,
+                    "count": 2,
+                    "start_run_index": 1,
+                    "dry_run": False,
+                    "user_input": "Test",
+                    "ai": {"provider": "auto"},
+                },
+            )
+            self.assertEqual(r_chunk.status_code, 200)
+            chunk_body = r_chunk.get_json()
+            self.assertEqual(len(chunk_body["records"]), 2)
+            self.assertEqual(chunk_body["key"]["bound_ips"], ["198.51.100.10"])
+            self.assertEqual(chunk_body["key"]["runs_used"], 2)
+
+        # 5. Different IP blocked (anti-sharing / anti-resell) and logged
+        r_ip2 = client.post(
+            "/api/run-chunk",
+            headers={"X-Access-Key": raw_key, "X-Vercel-Forwarded-For": "203.0.113.77"},
+            json={"schema": schema_dict, "count": 1},
+        )
+        self.assertEqual(r_ip2.status_code, 403)
+        self.assertEqual(r_ip2.get_json()["code"], "ip_mismatch")
+
+        r_over2 = client.get("/api/admin/overview").get_json()
+        self.assertGreaterEqual(r_over2["stats"]["ip_violations"], 1)
+        self.assertTrue(any(lg["status"] == "blocked_ip_mismatch" and lg["client_ip"] == "203.0.113.77" for lg in r_over2["logs"]))
+
+        # 6. Quota overflow from bound IP rejected cleanly
+        r_quota = client.post(
+            "/api/run-chunk",
+            headers={"X-Access-Key": raw_key, "X-Vercel-Forwarded-For": "198.51.100.10"},
+            json={"schema": schema_dict, "count": 2},
+        )
+        self.assertEqual(r_quota.status_code, 403)
+        self.assertEqual(r_quota.get_json()["code"], "quota_exceeded")
+
+        # 7. Admin revokes key -> immediate 403
+        r_rev = client.patch(f"/api/admin/keys/{key_id}", json={"status": "revoked"})
+        self.assertEqual(r_rev.status_code, 200)
+        r_after_rev = client.post(
+            "/api/inspect",
+            headers={"X-Access-Key": raw_key, "X-Vercel-Forwarded-For": "198.51.100.10"},
+            json={"url": "https://docs.google.com/forms/d/e/mockc/viewform"},
+        )
+        self.assertEqual(r_after_rev.status_code, 403)
+        self.assertEqual(r_after_rev.get_json()["code"], "revoked")
+
+    def test_schema_roundtrip_and_ssrf_guard(self) -> None:
+        raw_key, _, _ = _use_isolated_auth(self)
+        client = web_app.app.test_client()
+
+        data = [
+            None,
+            [
+                None,
+                [
+                    [1, "Pick", None, 2, [[1001, [["Yes", None, None, None, 0], ["No", None, None, None, 0]], 1]]],
+                ],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "Roundtrip",
+            ],
+        ]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/rt/viewform",
+            "https://docs.google.com/forms/d/e/rt/viewform",
+            _wrap_fb_html(data),
+        )
+        rebuilt = FormSchema.from_dict(schema.to_dict())
+        self.assertEqual(rebuilt.title, schema.title)
+        self.assertEqual(rebuilt.post_url, schema.post_url)
+        self.assertEqual(rebuilt.fields[0].entry_id, "1001")
+        self.assertEqual(rebuilt.fields[0].key, "entry.1001")
+        self.assertEqual([o.label for o in rebuilt.fields[0].options], ["Yes", "No"])
+
+        # Client-supplied cached schema pointing to loopback must be rejected (400)
+        evil_schema = schema.to_dict()
+        evil_schema["post_url"] = "http://127.0.0.1:8080/steal"
+        res = client.post(
+            "/api/run-chunk",
+            headers={"X-Access-Key": raw_key},
+            json={"schema": evil_schema, "count": 1, "dry_run": True},
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("Disallowed", res.get_json()["error"])
+
+    def test_turso_http_pipeline_backend(self) -> None:
+        captured: list[tuple[str, str, dict]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            payload = json.loads(req.read().decode("utf-8"))
+            captured.append((str(req.url), req.headers.get("authorization", ""), payload))
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "type": "ok",
+                            "response": {
+                                "type": "execute",
+                                "result": {
+                                    "cols": [{"name": "key_id"}, {"name": "max_runs"}],
+                                    "rows": [[{"type": "text", "value": "k_123"}, {"type": "integer", "value": "50"}]],
+                                },
+                            },
+                        },
+                        {"type": "ok", "response": {"type": "close"}},
+                    ]
+                },
+            )
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        with patch.dict(
+            os.environ,
+            {"TURSO_DATABASE_URL": "libsql://demo-user.turso.io", "TURSO_AUTH_TOKEN": "turso-tok"},
+            clear=False,
+        ):
+            store = SQLStore()
+            self.assertEqual(store.backend_name, "turso")
+            with patch("gform.storage.httpx.Client", side_effect=fake_client):
+                rows = store.query("SELECT key_id, max_runs FROM access_keys WHERE key_id = ?", ("k_123",))
+
+        self.assertEqual(len(captured), 1)
+        url, auth_hdr, sent = captured[0]
+        self.assertEqual(url, "https://demo-user.turso.io/v2/pipeline")
+        self.assertEqual(auth_hdr, "Bearer turso-tok")
+        self.assertEqual(sent["requests"][0]["stmt"]["args"], [{"type": "text", "value": "k_123"}])
+        self.assertEqual(rows, [{"key_id": "k_123", "max_runs": 50}])
+
+    def test_dotenv_loader_respects_existing_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gform_dotenv_") as tmp_dir:
+            env_path = Path(tmp_dir) / ".env"
+            env_path.write_text(
+                "# Comment\nGFORM_TEST_A=hello_world\nGFORM_TEST_B='quoted_val'\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"GFORM_TEST_B": "already_set"}, clear=False):
+                os.environ.pop("GFORM_TEST_A", None)
+                web_app._load_dotenv(env_path)
+                self.assertEqual(os.environ.get("GFORM_TEST_A"), "hello_world")
+                self.assertEqual(os.environ.get("GFORM_TEST_B"), "already_set")
+
+
+if __name__ == "__main__":
+    unittest.main()

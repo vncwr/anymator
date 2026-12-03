@@ -1,0 +1,1399 @@
+"""Free AI model router and compact context-aware Google Form answer generator."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import httpx
+
+from gform.schema import FormField, FormSchema, RawItemType
+
+
+class AIProviderError(RuntimeError):
+    """Raised when an AI provider fails or returns unusable output."""
+
+    def __init__(self, message: str, retry_after: float = 0.0, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.rate_limited = rate_limited
+
+
+PROVIDER_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "auto",
+        "name": "Auto Free Cascade (Zero Key)",
+        "requires_key": False,
+        "default_model": "auto",
+        "description": (
+            "Tries zero-key Pollinations, DevToolbox Workers AI (Llama 3.2 3B), "
+            "and local Ollama automatically with batching and rate-limit failover."
+        ),
+    },
+    {
+        "id": "pool",
+        "name": "Multi-API Pool (Parallel)",
+        "requires_key": False,
+        "default_model": "pool",
+        "description": (
+            "Distributes parallel workers across multiple API keys/models/providers with independent 429 cooldowns."
+        ),
+    },
+    {
+        "id": "pollinations",
+        "name": "Pollinations AI (Free)",
+        "requires_key": False,
+        "default_model": "openai-fast",
+        "description": (
+            "Zero-key anonymous inference on text.pollinations.ai (~45s cooldown per IP), "
+            "or unlimited with a free enter.pollinations.ai API key."
+        ),
+    },
+    {
+        "id": "devtoolbox",
+        "name": "DevToolbox Workers AI (Zero Key)",
+        "requires_key": False,
+        "default_model": "llama-3.2-3b-instruct",
+        "description": "Unauthenticated Cloudflare Workers AI endpoint running Llama 3.2 3B.",
+    },
+    {
+        "id": "ollama",
+        "name": "Local Ollama (Zero Key, Offline)",
+        "requires_key": False,
+        "default_model": "llama3.2",
+        "description": "Connects to local Ollama at http://localhost:11434.",
+    },
+    {
+        "id": "openrouter",
+        "name": "OpenRouter (:free Tier)",
+        "requires_key": True,
+        "default_model": "openrouter/free",
+        "description": "Free-tier open-weight models via OpenRouter API key.",
+    },
+    {
+        "id": "groq",
+        "name": "Groq (Free Tier)",
+        "requires_key": True,
+        "default_model": "llama-3.1-8b-instant",
+        "description": "High-speed free-tier inference via Groq API key (use llama-3.1-8b-instant for high throughput).",
+    },
+    {
+        "id": "gemini",
+        "name": "Google Gemini (Free AI Studio)",
+        "requires_key": True,
+        "default_model": "gemini-2.5-flash",
+        "description": "Google AI Studio free-tier Gemini Flash API.",
+    },
+    {
+        "id": "custom",
+        "name": "Custom OpenAI-Compatible",
+        "requires_key": False,
+        "default_model": "gpt-4o-mini",
+        "description": "Any OpenAI-compatible /v1/chat/completions endpoint.",
+    },
+]
+
+
+@dataclass(slots=True)
+class APIProfile:
+    """Single endpoint entry inside a Multi-API Pool."""
+
+    provider: str
+    model: str = ""
+    api_key: str = ""
+    base_url: str = ""
+    enabled: bool = True
+    label: str = ""
+
+    def fingerprint(self) -> str:
+        key_hash = hashlib.sha256(self.api_key.strip().encode("utf-8")).hexdigest()[:10] if self.api_key.strip() else "nokey"
+        return f"{self.provider}|{self.model.strip()}|{key_hash}|{self.base_url.strip()}"
+
+    def display_name(self) -> str:
+        if self.label.strip():
+            return self.label.strip()
+        return f"{self.provider}/{self.model or 'default'}"
+
+
+@dataclass(slots=True)
+class AIConfig:
+    """User-selected AI provider configuration."""
+
+    provider: str = "auto"
+    model: str = ""
+    api_key: str = ""
+    base_url: str = ""
+    diversity: str = "varied"  # "varied" | "consistent"
+    batch_size: int = 4
+    allow_heuristic_fallback: bool = False
+    api_pool: list[APIProfile] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class AIGenerationResult:
+    """Generated answer sets plus exact provider provenance."""
+
+    answers_list: list[dict[str, Any]]
+    provider_used: str
+    model_used: str
+    is_ai: bool = True
+    notes: list[str] = field(default_factory=list)
+
+
+_POLLINATIONS_LOCK = threading.Lock()
+_POLLINATIONS_NEXT_READY_AT = 0.0
+
+# Per-API-profile cooldown registry for parallel multi-API pools
+_POOL_LOCK = threading.Lock()
+_POOL_COOLDOWNS: dict[str, float] = {}
+_POOL_RR_COUNTER = 0
+
+
+def _get_pool_wait(profile: APIProfile) -> float:
+    if profile.provider == "pollinations" and not profile.api_key.strip():
+        return _get_pollinations_wait()
+    fp = profile.fingerprint()
+    with _POOL_LOCK:
+        return max(0.0, _POOL_COOLDOWNS.get(fp, 0.0) - time.monotonic())
+
+
+def _set_pool_cooldown(profile: APIProfile, seconds: float) -> None:
+    if profile.provider == "pollinations" and not profile.api_key.strip():
+        _set_pollinations_cooldown(seconds)
+        return
+    fp = profile.fingerprint()
+    with _POOL_LOCK:
+        _POOL_COOLDOWNS[fp] = max(_POOL_COOLDOWNS.get(fp, 0.0), time.monotonic() + max(0.0, seconds))
+
+
+def _next_pool_cursor(pool_len: int) -> int:
+    global _POOL_RR_COUNTER
+    with _POOL_LOCK:
+        idx = _POOL_RR_COUNTER % max(1, pool_len)
+        _POOL_RR_COUNTER += 1
+        return idx
+
+
+def _set_pollinations_cooldown(seconds: float) -> None:
+    global _POLLINATIONS_NEXT_READY_AT
+    with _POLLINATIONS_LOCK:
+        _POLLINATIONS_NEXT_READY_AT = max(_POLLINATIONS_NEXT_READY_AT, time.monotonic() + max(0.0, seconds))
+
+
+def _get_pollinations_wait() -> float:
+    with _POLLINATIONS_LOCK:
+        return max(0.0, _POLLINATIONS_NEXT_READY_AT - time.monotonic())
+
+
+def extract_json_payload(raw_text: Any) -> Any:
+    """Extract JSON object/array from LLM text, recovering complete objects from truncated arrays."""
+    if isinstance(raw_text, (dict, list)):
+        return raw_text
+    if not isinstance(raw_text, str):
+        raise AIProviderError("AI response is not text or JSON.")
+
+    text = raw_text.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch in "{[":
+            try:
+                parsed, _ = decoder.raw_decode(text, idx)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except json.JSONDecodeError:
+                if ch == "[":
+                    recovered: list[dict[str, Any]] = []
+                    pos = idx + 1
+                    while pos < len(text):
+                        obj_start = text.find("{", pos)
+                        if obj_start < 0:
+                            break
+                        try:
+                            obj, end_pos = decoder.raw_decode(text, obj_start)
+                            if isinstance(obj, dict):
+                                recovered.append(obj)
+                            pos = end_pos
+                        except json.JSONDecodeError:
+                            break
+                    if recovered:
+                        return recovered
+                # Do not fall into inner `[` values inside an unclosed top-level `{ ... }` object
+                if ch == "{":
+                    break
+    raise AIProviderError(f"Could not parse JSON from AI output: {text[:240]}")
+
+
+_SHORT_TYPES: dict[int, str] = {
+    RawItemType.SHORT_ANSWER: "short",
+    RawItemType.PARAGRAPH: "para",
+    RawItemType.MULTIPLE_CHOICE: "mc",
+    RawItemType.DROPDOWN: "drop",
+    RawItemType.CHECKBOXES: "chk",
+    RawItemType.LINEAR_SCALE: "scale",
+    RawItemType.GRID: "grid",
+    RawItemType.DATE: "date",
+    RawItemType.TIME: "time",
+    RawItemType.RATING: "rate",
+}
+
+
+def _compact_fields_payload(
+    schema: FormSchema,
+    fields_subset: list[FormField],
+    dedupe_options: bool = True,
+) -> tuple[dict[str, list[str]], list[dict[str, Any]], dict[str, str]]:
+    """
+    Build a token-efficient schema representation using short aliases (`f0`, `f1`, ...),
+    optionally deduplicating repeated option sets (`S1`, `S2`, ...) for larger models.
+    """
+    option_counts: dict[tuple[str, ...], int] = {}
+    if dedupe_options:
+        for f in fields_subset:
+            if f.options:
+                labels = tuple(o.label for o in f.options if not o.is_other)
+                if labels:
+                    option_counts[labels] = option_counts.get(labels, 0) + 1
+
+    option_sets: dict[str, list[str]] = {}
+    tuple_to_set_id: dict[tuple[str, ...], str] = {}
+    set_idx = 1
+    for labels_tuple, freq in option_counts.items():
+        if freq >= 2:
+            sid = f"S{set_idx}"
+            set_idx += 1
+            option_sets[sid] = list(labels_tuple)
+            tuple_to_set_id[labels_tuple] = sid
+
+    alias_to_key: dict[str, str] = {}
+    compact_fields: list[dict[str, Any]] = []
+
+    for idx, f in enumerate(fields_subset):
+        alias = f"f{idx}"
+        alias_to_key[alias] = f.key
+        short_t = "email" if f.key == "emailAddress" else _SHORT_TYPES.get(f.raw_type, "text")
+        if f.raw_type == RawItemType.GRID:
+            short_t = "grid_chk" if f.is_checkbox_grid else "grid_mc"
+        elif f.raw_type == RawItemType.TIME and f.is_duration:
+            short_t = "dur"
+
+        q_text = f.row_label if (f.row_label and f.title == f.section_title) else f.display_title
+        spec: dict[str, Any] = {
+            "k": alias,
+            "q": q_text[:160],
+            "t": short_t,
+        }
+        if f.required:
+            spec["req"] = 1
+
+        if f.options:
+            labels = [o.label for o in f.options if not o.is_other]
+            t_labels = tuple(labels)
+            if t_labels in tuple_to_set_id:
+                spec["os"] = tuple_to_set_id[t_labels]
+            else:
+                spec["opts"] = labels
+            if f.has_other:
+                spec["other"] = 1
+
+            # Hint to avoid dead-end early-exit consent/branch options when completing the full survey
+            early_exit = [o.label for o in f.options if o.next_page_index == -1]
+            continuing = [o.label for o in f.options if o.next_page_index is not None and o.next_page_index >= 0]
+            if early_exit and continuing:
+                spec["note"] = f"Pick '{continuing[0]}' to proceed through the survey."
+
+        if f.raw_type in (RawItemType.LINEAR_SCALE, RawItemType.RATING):
+            if f.scale_low_label or f.scale_high_label:
+                spec["scale"] = [f.scale_low_label or "", f.scale_high_label or ""]
+
+        if f.raw_type == RawItemType.DATE:
+            spec["fmt"] = (
+                "YYYY-MM-DD HH:MM"
+                if (f.include_year and f.include_time)
+                else "YYYY-MM-DD"
+                if f.include_year
+                else "MM-DD"
+            )
+        elif f.raw_type == RawItemType.TIME:
+            spec["fmt"] = "H:MM:SS" if f.is_duration else "HH:MM"
+
+        if f.validation and f.validation.description and f.validation.description != "Text validation":
+            spec["val"] = f.validation.description[:100]
+
+        compact_fields.append(spec)
+
+    return option_sets, compact_fields, alias_to_key
+
+
+def build_generation_prompts(
+    schema: FormSchema,
+    user_input: str,
+    count: int,
+    diversity: str = "varied",
+    overrides: dict[str, Any] | None = None,
+    start_run_index: int = 1,
+    fields_subset: list[FormField] | None = None,
+    dedupe_options: bool = True,
+) -> tuple[str, str, dict[str, str]]:
+    """Build compact system/user prompts and return (system_msg, user_msg, alias_to_key)."""
+    overrides = overrides or {}
+    target_fields = [
+        f
+        for f in (fields_subset if fields_subset is not None else schema.fields)
+        if not (f.key in overrides and overrides[f.key] not in (None, ""))
+    ]
+
+    option_sets, compact_fields, alias_to_key = _compact_fields_payload(
+        schema, target_fields, dedupe_options=dedupe_options
+    )
+
+    system_msg = (
+        "Generate realistic Google Form answer JSON matching the user's persona/instructions. "
+        "Keep answers internally coherent across questions. "
+        "Output ONLY valid raw JSON (never Python/JS code or markdown)."
+    )
+
+    sample_obj = {}
+    for spec in compact_fields[:4]:
+        q_low = spec["q"].lower()
+        if spec.get("t") in ("chk", "grid_chk"):
+            opts = option_sets.get(spec.get("os", ""), spec.get("opts", ["Option 1"]))
+            sample_obj[spec["k"]] = [opts[0]] if opts else ["Option 1"]
+        elif spec.get("os"):
+            sample_obj[spec["k"]] = option_sets[spec["os"]][0]
+        elif spec.get("opts"):
+            sample_obj[spec["k"]] = spec["opts"][0]
+        elif "email" in q_low:
+            sample_obj[spec["k"]] = "alex.reyes@example.com"
+        elif "age" in q_low:
+            sample_obj[spec["k"]] = "20"
+        elif "program" in q_low or "course" in q_low:
+            sample_obj[spec["k"]] = "BSCS"
+        elif "name" in q_low and not spec.get("req"):
+            sample_obj[spec["k"]] = ""
+        else:
+            sample_obj[spec["k"]] = "Realistic value"
+
+    if count == 1:
+        shape_rule = (
+            f"Return ONE JSON object mapping every key 'k' ({compact_fields[0]['k']}..{compact_fields[-1]['k']}) to its answer.\n"
+            f"Format: {json.dumps(sample_obj, ensure_ascii=False)}"
+        )
+    else:
+        shape_rule = (
+            f"Return a JSON array of exactly {count} distinct objects (runs #{start_run_index}..#{start_run_index + count - 1}), "
+            f"each mapping every key 'k' ({compact_fields[0]['k']}..{compact_fields[-1]['k']}) to its answer.\n"
+            f"Format: [{json.dumps(sample_obj, ensure_ascii=False)}, ...]"
+        )
+
+    diversity_line = (
+        "Make each profile distinct and natural while following the prompt."
+        if (diversity == "varied" and count > 1)
+        else "Keep answers closely aligned with the prompt."
+    )
+
+    desc_snippet = (schema.description or "")[:360]
+    parts = [
+        f"Title: {schema.title[:180]}",
+        f"Summary: {desc_snippet}" if desc_snippet else "",
+        f"User Input: {user_input.strip() or 'Generate realistic balanced responses.'}",
+        f"Pinned Overrides: {json.dumps({k: v for k, v in overrides.items() if v not in (None, '')}, ensure_ascii=False)}"
+        if any(v not in (None, "") for v in overrides.values())
+        else "",
+        f"Shared Option Sets: {json.dumps(option_sets, ensure_ascii=False)}" if option_sets else "",
+        f"Fields: {json.dumps(compact_fields, ensure_ascii=False)}",
+        (
+            "Rules: Pick exact strings from 'opts' or referenced Shared Option Set 'os'. "
+            "For numbered scale/Likert options (like '4 - Always'), you may output just the leading number ('4') to save tokens. "
+            "For 'chk'/'grid_chk' return an array of strings. Respect 'req' and 'val'. "
+            "For required short-text fields (e.g. age, program/course), give realistic domain-fit values (never 'N/A' or blank). "
+            "For course/program fields, ALWAYS use standard abbreviated codes (e.g., BSCS, BSIT, BSIS, BSCpE, BSEE, BSCE, BSBA, BSEd). "
+            "If the form asks not to enter a real name or a name field is optional, leave it blank ''. "
+            + diversity_line
+        ),
+        shape_rule,
+    ]
+    user_msg = "\n".join(p for p in parts if p)
+    return system_msg, user_msg, alias_to_key
+
+
+def _normalize_batch_response(
+    parsed: Any,
+    expected_count: int,
+    fields: list[FormField],
+    alias_to_key: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Coerce parsed JSON into list[dict[str, Any]] keyed by canonical `entry.<id>` / `emailAddress`."""
+    alias_to_key = alias_to_key or {}
+    if isinstance(parsed, dict):
+        for wrapper_key in ("responses", "answers", "profiles", "items", "data"):
+            if isinstance(parsed.get(wrapper_key), list):
+                parsed = parsed[wrapper_key]
+                break
+
+    if isinstance(parsed, dict):
+        items = [parsed]
+    elif isinstance(parsed, list):
+        items = [x for x in parsed if isinstance(x, dict)]
+    else:
+        raise AIProviderError("AI JSON payload is neither an object nor an array of objects.")
+
+    if not items:
+        raise AIProviderError("AI returned an empty JSON response.")
+
+    bare_to_key = {f.entry_id: f.key for f in fields}
+    title_to_key = {f.display_title.lower(): f.key for f in fields}
+    normalized_items: list[dict[str, Any]] = []
+
+    for item in items:
+        remapped: dict[str, Any] = {}
+        for k, v in item.items():
+            ks = str(k).strip()
+            if ks in alias_to_key:
+                remapped[alias_to_key[ks]] = v
+            elif ks in bare_to_key:
+                remapped[bare_to_key[ks]] = v
+            elif ks.lower() in title_to_key:
+                remapped[title_to_key[ks.lower()]] = v
+            else:
+                remapped[ks] = v
+        normalized_items.append(remapped)
+
+    while len(normalized_items) < expected_count:
+        normalized_items.append(dict(normalized_items[len(normalized_items) % len(items)]))
+    return normalized_items[:expected_count]
+
+
+def _call_pollinations(
+    system_msg: str,
+    user_msg: str,
+    model: str,
+    api_key: str,
+    wait_for_cooldown: bool = True,
+    stop_check: Callable[[], bool] | None = None,
+) -> tuple[str, str]:
+    chosen_model = model or "openai-fast"
+    if api_key.strip():
+        url = "https://gen.pollinations.ai/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": chosen_model,
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": 0.85,
+        }
+        with httpx.Client(timeout=45.0) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code in (402, 429):
+                raise AIProviderError(
+                    f"Pollinations API returned HTTP {resp.status_code}: {resp.text[:200]}",
+                    rate_limited=True,
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"], chosen_model
+
+    wait_s = _get_pollinations_wait()
+    if wait_s > 0:
+        if not wait_for_cooldown:
+            raise AIProviderError(
+                f"Pollinations free IP cooldown active ({wait_s:.0f}s remaining).",
+                retry_after=wait_s,
+                rate_limited=True,
+            )
+        deadline = time.monotonic() + wait_s + 0.5
+        while time.monotonic() < deadline:
+            if stop_check and stop_check():
+                raise AIProviderError("Cancelled while waiting for Pollinations cooldown.")
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+    payload = {
+        "model": chosen_model if chosen_model != "auto" else "openai-fast",
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        "seed": random.randint(1, 999_999),
+    }
+    with httpx.Client(timeout=45.0) as client:
+        resp = client.post("https://text.pollinations.ai/", json=payload)
+        if resp.status_code == 413:
+            raise AIProviderError(
+                "Pollinations anonymous prompt exceeded payload size limit (413).",
+                rate_limited=False,
+            )
+        if resp.status_code in (402, 429):
+            retry_after = 45.0
+            try:
+                err = resp.json().get("error", {})
+                msg = str(err.get("message", resp.text))
+                m = re.search(r"(\d+)\s*s", msg)
+                if m:
+                    retry_after = float(m.group(1)) + 1.0
+            except Exception:
+                msg = resp.text[:200]
+            _set_pollinations_cooldown(retry_after)
+            raise AIProviderError(
+                f"Pollinations free limit reached: {msg}",
+                retry_after=retry_after,
+                rate_limited=True,
+            )
+        resp.raise_for_status()
+        _set_pollinations_cooldown(46.0)
+        return resp.text, payload["model"]
+
+
+def _call_devtoolbox(system_msg: str, user_msg: str, model: str) -> tuple[Any, str]:
+    chosen_model = model or "llama-3.2-3b-instruct"
+    combined_prompt = (
+        f"{system_msg}\n\n{user_msg}\n\n"
+        "CRITICAL: Output ONLY raw JSON ({...} or [...]). Never write Python, JS, or markdown."
+    )
+    with httpx.Client(timeout=35.0) as client:
+        resp = client.post(
+            "https://devtoolbox-api.devtoolbox-api.workers.dev/ai/generate",
+            json={"prompt": combined_prompt},
+        )
+        if resp.status_code == 429:
+            raise AIProviderError("DevToolbox AI rate limit reached.", retry_after=10.0, rate_limited=True)
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("response", ""), str(data.get("model") or chosen_model)
+
+
+def _parse_retry_after(resp: httpx.Response, body_text: str, default_wait: float = 10.0) -> float:
+    """Extract wait duration in seconds from HTTP Retry-After headers or provider error text."""
+    ra = resp.headers.get("retry-after") or resp.headers.get("x-ratelimit-reset-tokens")
+    if ra:
+        ra_s = ra.strip().lower()
+        if re.fullmatch(r"\d+(?:\.\d+)?", ra_s):
+            return min(65.0, max(1.0, float(ra_s) + 0.5))
+        m_dur = re.match(r"^(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)$", ra_s)
+        if m_dur:
+            mins = int(m_dur.group(1) or 0)
+            val = float(m_dur.group(2))
+            secs = (val / 1000.0) if m_dur.group(3) == "ms" else val
+            return min(65.0, max(1.0, mins * 60.0 + secs + 0.5))
+
+    m_body = re.search(
+        r"try again in\s+(?:(\d+)m)?(\d+(?:\.\d+)?)\s*(ms|s)",
+        body_text,
+        re.IGNORECASE,
+    )
+    if m_body:
+        mins = int(m_body.group(1) or 0)
+        val = float(m_body.group(2))
+        secs = (val / 1000.0) if m_body.group(3).lower() == "ms" else val
+        return min(65.0, max(1.0, mins * 60.0 + secs + 0.5))
+
+    return default_wait
+
+
+def _sleep_cooperative(seconds: float, stop_check: Callable[[], bool] | None = None) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if stop_check and stop_check():
+            raise AIProviderError("Cancelled while waiting for AI provider rate limit.")
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+
+def _call_openai_compatible(
+    base_url: str,
+    system_msg: str,
+    user_msg: str,
+    model: str,
+    api_key: str,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[str, str]:
+    endpoint = base_url.rstrip("/")
+    if not endpoint.endswith("/chat/completions"):
+        endpoint += "/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    if extra_headers:
+        headers.update(extra_headers)
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.85,
+    }
+    with httpx.Client(timeout=45.0) as client:
+        resp = client.post(endpoint, headers=headers, json=payload)
+        if resp.status_code in (402, 429):
+            wait_s = _parse_retry_after(resp, resp.text, default_wait=12.0)
+            raise AIProviderError(
+                f"Provider rate-limited/quota ({resp.status_code}): {resp.text[:220]}",
+                retry_after=wait_s,
+                rate_limited=True,
+            )
+        if resp.status_code >= 400:
+            raise AIProviderError(f"HTTP {resp.status_code}: {resp.text[:240]}")
+        data = resp.json()
+        return data["choices"][0]["message"]["content"], model
+
+
+def _call_gemini(system_msg: str, user_msg: str, model: str, api_key: str) -> tuple[str, str]:
+    if not api_key.strip():
+        raise AIProviderError("Google Gemini requires a free AI Studio API key.")
+    chosen_model = model or "gemini-2.5-flash"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen_model}:generateContent"
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_msg}]},
+        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+        "generationConfig": {
+            "temperature": 0.85,
+            "responseMimeType": "application/json",
+        },
+    }
+    with httpx.Client(timeout=45.0) as client:
+        resp = client.post(url, params={"key": api_key.strip()}, json=payload)
+        if resp.status_code == 429:
+            wait_s = _parse_retry_after(resp, resp.text, default_wait=15.0)
+            raise AIProviderError(
+                f"Gemini free-tier rate limit: {resp.text[:200]}",
+                retry_after=wait_s,
+                rate_limited=True,
+            )
+        if resp.status_code >= 400:
+            raise AIProviderError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise AIProviderError(f"Gemini returned no candidates: {data}")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts)
+        return text, chosen_model
+
+
+def list_ollama_models(base_url: str = "http://localhost:11434") -> list[str]:
+    """Query local Ollama for installed models; returns empty list if Ollama is not running."""
+    try:
+        with httpx.Client(timeout=2.0) as client:
+            resp = client.get(f"{base_url.rstrip('/')}/api/tags")
+            if resp.status_code == 200:
+                models = resp.json().get("models") or []
+                return [str(m.get("name")) for m in models if m.get("name")]
+    except Exception:
+        return []
+    return []
+
+
+def _call_ollama(system_msg: str, user_msg: str, model: str, base_url: str) -> tuple[str, str]:
+    root = (base_url or "http://localhost:11434").rstrip("/")
+    chosen_model = model
+    if not chosen_model or chosen_model == "auto":
+        installed = list_ollama_models(root)
+        if not installed:
+            raise AIProviderError("Ollama is not running or has no models installed.")
+        chosen_model = installed[0]
+    payload = {
+        "model": chosen_model,
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        "stream": False,
+        "format": "json",
+    }
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.post(f"{root}/api/chat", json=payload)
+            if resp.status_code >= 400:
+                raise AIProviderError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
+            data = resp.json()
+            return data["message"]["content"], chosen_model
+    except httpx.HTTPError as exc:
+        raise AIProviderError(f"Cannot reach Ollama at {root}: {exc}") from exc
+
+
+def heuristic_fallback_answers(schema: FormSchema, count: int, start_index: int = 1) -> list[dict[str, Any]]:
+    """Explicit offline fallback used only when the user opts into allow_heuristic_fallback."""
+    out: list[dict[str, Any]] = []
+    for offset in range(count):
+        idx = start_index + offset
+        row: dict[str, Any] = {}
+        for f in schema.fields:
+            if f.key == "emailAddress":
+                row[f.key] = f"respondent{idx}@example.com"
+                continue
+            continuing = [o.label for o in f.options if not o.is_other and o.next_page_index != -1]
+            selectable = continuing or [o.label for o in f.options if not o.is_other]
+            if f.raw_type in (
+                RawItemType.MULTIPLE_CHOICE,
+                RawItemType.DROPDOWN,
+                RawItemType.LINEAR_SCALE,
+                RawItemType.RATING,
+            ) or (f.raw_type == RawItemType.GRID and not f.is_checkbox_grid):
+                if selectable:
+                    row[f.key] = random.choice(selectable)
+            elif f.raw_type == RawItemType.CHECKBOXES or (
+                f.raw_type == RawItemType.GRID and f.is_checkbox_grid
+            ):
+                if selectable:
+                    k = min(len(selectable), random.randint(1, min(3, len(selectable))))
+                    row[f.key] = random.sample(selectable, k)
+            elif f.raw_type == RawItemType.DATE:
+                row[f.key] = "2026-05-15"
+            elif f.raw_type == RawItemType.TIME:
+                row[f.key] = "01:15:00" if f.is_duration else "10:30"
+            else:
+                t = f.display_title.lower()
+                if "email" in t:
+                    row[f.key] = f"user{idx}@example.com"
+                elif "name" in t and not f.required:
+                    row[f.key] = ""
+                elif "name" in t:
+                    row[f.key] = f"Respondent {idx}"
+                elif "age" in t:
+                    row[f.key] = str(random.randint(19, 24))
+                elif "program" in t or "course" in t:
+                    row[f.key] = random.choice(["BSCS", "BSIT", "BSCpE", "BSIS", "BSEE"])
+                else:
+                    row[f.key] = f"Sample response {idx} for {f.title}"
+        out.append(row)
+    return out
+
+
+def _invoke_single_provider(
+    provider_id: str,
+    system_msg: str,
+    user_msg: str,
+    config: AIConfig,
+    wait_for_cooldown: bool = True,
+    stop_check: Callable[[], bool] | None = None,
+) -> tuple[Any, str, str]:
+    if provider_id == "pollinations":
+        raw, model_used = _call_pollinations(
+            system_msg,
+            user_msg,
+            config.model,
+            config.api_key,
+            wait_for_cooldown=wait_for_cooldown,
+            stop_check=stop_check,
+        )
+        return raw, "pollinations", model_used
+
+    if provider_id == "devtoolbox":
+        raw, model_used = _call_devtoolbox(system_msg, user_msg, config.model)
+        return raw, "devtoolbox", model_used
+
+    if provider_id == "ollama":
+        raw, model_used = _call_ollama(system_msg, user_msg, config.model, config.base_url)
+        return raw, "ollama", model_used
+
+    if provider_id == "openrouter":
+        if not config.api_key.strip():
+            raise AIProviderError("OpenRouter requires an API key (free tier available at openrouter.ai).")
+        model_name = config.model or "openrouter/free"
+        raw, model_used = _call_openai_compatible(
+            "https://openrouter.ai/api/v1",
+            system_msg,
+            user_msg,
+            model_name,
+            config.api_key,
+            extra_headers={"X-Title": "GForm AI Automator"},
+        )
+        return raw, "openrouter", model_used
+
+    if provider_id == "groq":
+        if not config.api_key.strip():
+            raise AIProviderError("Groq requires an API key (free tier available at console.groq.com).")
+        model_name = config.model or "llama-3.1-8b-instant"
+        raw, model_used = _call_openai_compatible(
+            "https://api.groq.com/openai/v1",
+            system_msg,
+            user_msg,
+            model_name,
+            config.api_key,
+        )
+        return raw, "groq", model_used
+
+    if provider_id == "gemini":
+        raw, model_used = _call_gemini(system_msg, user_msg, config.model, config.api_key)
+        return raw, "gemini", model_used
+
+    if provider_id == "custom":
+        if not config.base_url.strip():
+            raise AIProviderError("Custom provider requires a base_url.")
+        raw, model_used = _call_openai_compatible(
+            config.base_url,
+            system_msg,
+            user_msg,
+            config.model or "gpt-4o-mini",
+            config.api_key,
+        )
+        return raw, "custom", model_used
+
+    raise AIProviderError(f"Unknown AI provider: {provider_id}")
+
+
+def recommended_batch_size(schema: FormSchema, config: AIConfig) -> int:
+    """Adapt profiles-per-call to field count so free models do not hit payload/output truncation."""
+    requested = max(1, min(8, config.batch_size))
+    n_fields = len(schema.fields)
+    if config.provider == "pool":
+        active = [p for p in config.api_pool if p.enabled]
+        if active and all(p.provider in ("groq", "gemini", "openrouter", "custom") for p in active):
+            return requested if n_fields <= 25 else min(requested, 3)
+        if active and all(p.provider == "devtoolbox" for p in active) and n_fields > 20:
+            return 1
+        return min(requested, 2) if n_fields > 12 else requested
+    if config.provider in ("groq", "gemini", "openrouter", "custom"):
+        return requested if n_fields <= 25 else min(requested, 3)
+    if n_fields > 20:
+        return 1
+    if n_fields > 12:
+        return min(requested, 2)
+    return requested
+
+
+def _generate_with_pool(
+    schema: FormSchema,
+    fields_subset: list[FormField],
+    user_input: str,
+    count: int,
+    config: AIConfig,
+    overrides: dict[str, Any],
+    start_run_index: int,
+    status_cb: Callable[[str], None] | None,
+    stop_check: Callable[[], bool] | None,
+) -> AIGenerationResult:
+    """Round-robin across enabled APIProfile entries with independent per-endpoint cooldowns."""
+    active = [p for p in config.api_pool if p.enabled]
+    if not active:
+        raise AIProviderError("Multi-API Pool has no enabled API entries.")
+
+    notes: list[str] = []
+    errors: list[str] = []
+    max_attempts = max(len(active) * 3, 6)
+    cooldown_waits = 0
+
+    for _ in range(max_attempts):
+        if stop_check and stop_check():
+            raise AIProviderError("Cancelled by user.")
+
+        cursor = _next_pool_cursor(len(active))
+        ordered = [active[(cursor + offset) % len(active)] for offset in range(len(active))]
+
+        chosen: APIProfile | None = None
+        for cand in ordered:
+            if _get_pool_wait(cand) <= 0.25:
+                chosen = cand
+                break
+
+        if chosen is None:
+            cooldown_waits += 1
+            if cooldown_waits > 4:
+                break
+            waits = [(_get_pool_wait(p), p) for p in active]
+            waits.sort(key=lambda item: item[0])
+            min_wait, chosen = waits[0]
+            if min_wait > 0.2:
+                if status_cb:
+                    status_cb(
+                        f"[Pool] All {len(active)} API(s) cooling down; waiting {min_wait:.1f}s for {chosen.display_name()}..."
+                    )
+                _sleep_cooperative(min_wait, stop_check)
+
+        temp_cfg = AIConfig(
+            provider=chosen.provider,
+            model=chosen.model,
+            api_key=chosen.api_key,
+            base_url=chosen.base_url,
+            diversity=config.diversity,
+            batch_size=config.batch_size,
+        )
+        try:
+            if chosen.provider == "devtoolbox" and len(fields_subset) > 10:
+                merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
+                used_model = "llama-3.2-3b-instruct"
+                for start in range(0, len(fields_subset), 10):
+                    slice_fields = fields_subset[start : start + 10]
+                    s_msg, u_msg, a_map = build_generation_prompts(
+                        schema=schema,
+                        user_input=user_input,
+                        count=count,
+                        diversity=config.diversity,
+                        overrides=overrides,
+                        start_run_index=start_run_index,
+                        fields_subset=slice_fields,
+                        dedupe_options=False,
+                    )
+                    raw, _, used_model = _invoke_single_provider(
+                        "devtoolbox", s_msg, u_msg, temp_cfg, wait_for_cooldown=False, stop_check=stop_check
+                    )
+                    parsed = extract_json_payload(raw)
+                    sub_answers = _normalize_batch_response(parsed, count, slice_fields, a_map)
+                    for i in range(count):
+                        merged_runs[i].update(sub_answers[i])
+                return AIGenerationResult(
+                    answers_list=merged_runs,
+                    provider_used="devtoolbox",
+                    model_used=used_model,
+                    is_ai=True,
+                    notes=notes,
+                )
+
+            system_msg, user_msg, alias_to_key = build_generation_prompts(
+                schema=schema,
+                user_input=user_input,
+                count=count,
+                diversity=config.diversity,
+                overrides=overrides,
+                start_run_index=start_run_index,
+                fields_subset=fields_subset,
+                dedupe_options=(chosen.provider != "devtoolbox"),
+            )
+            raw, used_prov, used_model = _invoke_single_provider(
+                chosen.provider,
+                system_msg,
+                user_msg,
+                temp_cfg,
+                wait_for_cooldown=False,
+                stop_check=stop_check,
+            )
+            parsed = extract_json_payload(raw)
+            answers = _normalize_batch_response(parsed, count, fields_subset, alias_to_key)
+            return AIGenerationResult(
+                answers_list=answers,
+                provider_used=used_prov,
+                model_used=used_model,
+                is_ai=True,
+                notes=notes,
+            )
+        except AIProviderError as exc:
+            if exc.rate_limited:
+                cd = max(1.5, exc.retry_after or 10.0)
+                _set_pool_cooldown(chosen, cd)
+                msg = f"[Pool] {chosen.display_name()} hit rate limit ({cd:.0f}s cooldown); rotating."
+            else:
+                _set_pool_cooldown(chosen, 2.5)
+                msg = f"[Pool] {chosen.display_name()} error: {exc}"
+            errors.append(msg)
+            notes.append(msg)
+        except Exception as exc:
+            _set_pool_cooldown(chosen, 2.5)
+            msg = f"[Pool] {chosen.display_name()} unexpected error: {exc}"
+            errors.append(msg)
+            notes.append(msg)
+
+    raise AIProviderError("All API pool entries failed or stayed rate-limited: " + " | ".join(errors[-4:]))
+
+
+def _generate_chunk_for_fields(
+    schema: FormSchema,
+    fields_subset: list[FormField],
+    user_input: str,
+    count: int,
+    config: AIConfig,
+    overrides: dict[str, Any],
+    start_run_index: int,
+    status_cb: Callable[[str], None] | None,
+    stop_check: Callable[[], bool] | None,
+) -> AIGenerationResult:
+    notes: list[str] = []
+
+    if config.provider == "pool":
+        return _generate_with_pool(
+            schema=schema,
+            fields_subset=fields_subset,
+            user_input=user_input,
+            count=count,
+            config=config,
+            overrides=overrides,
+            start_run_index=start_run_index,
+            status_cb=status_cb,
+            stop_check=stop_check,
+        )
+
+    if config.provider != "auto":
+        # Small 3B DevToolbox model needs direct `opts` (no `os` indirection) and <=10 fields per request
+        if config.provider == "devtoolbox" and len(fields_subset) > 10:
+            merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
+            used_model = "llama-3.2-3b-instruct"
+            for start in range(0, len(fields_subset), 10):
+                slice_fields = fields_subset[start : start + 10]
+                s_msg, u_msg, a_map = build_generation_prompts(
+                    schema=schema,
+                    user_input=user_input,
+                    count=count,
+                    diversity=config.diversity,
+                    overrides=overrides,
+                    start_run_index=start_run_index,
+                    fields_subset=slice_fields,
+                    dedupe_options=False,
+                )
+                raw, _, used_model = _invoke_single_provider(
+                    "devtoolbox", s_msg, u_msg, config, wait_for_cooldown=True, stop_check=stop_check
+                )
+                parsed = extract_json_payload(raw)
+                sub_answers = _normalize_batch_response(parsed, count, slice_fields, a_map)
+                for i in range(count):
+                    merged_runs[i].update(sub_answers[i])
+            return AIGenerationResult(
+                answers_list=merged_runs,
+                provider_used="devtoolbox",
+                model_used=used_model,
+                is_ai=True,
+                notes=notes,
+            )
+
+        system_msg, user_msg, alias_to_key = build_generation_prompts(
+            schema=schema,
+            user_input=user_input,
+            count=count,
+            diversity=config.diversity,
+            overrides=overrides,
+            start_run_index=start_run_index,
+            fields_subset=fields_subset,
+            dedupe_options=(config.provider != "devtoolbox"),
+        )
+        max_attempts = 4
+        for attempt in range(1, max_attempts + 1):
+            try:
+                raw, prov, model_used = _invoke_single_provider(
+                    config.provider,
+                    system_msg,
+                    user_msg,
+                    config,
+                    wait_for_cooldown=True,
+                    stop_check=stop_check,
+                )
+                parsed = extract_json_payload(raw)
+                answers = _normalize_batch_response(parsed, count, fields_subset, alias_to_key)
+                return AIGenerationResult(
+                    answers_list=answers,
+                    provider_used=prov,
+                    model_used=model_used,
+                    is_ai=True,
+                    notes=notes,
+                )
+            except AIProviderError as exc:
+                if exc.rate_limited and attempt < max_attempts:
+                    wait_s = max(1.5, exc.retry_after or 10.0)
+                    if status_cb:
+                        status_cb(
+                            f"{config.provider} rate-limited (429); waiting {wait_s:.1f}s before retry {attempt}/{max_attempts - 1}..."
+                        )
+                    _sleep_cooperative(wait_s, stop_check)
+                    continue
+                raise
+
+    cascade: list[tuple[str, bool]] = []
+    if list_ollama_models(config.base_url or "http://localhost:11434"):
+        cascade.append(("ollama", False))
+    if _get_pollinations_wait() <= 0.5:
+        cascade.append(("pollinations", False))
+        cascade.append(("devtoolbox", False))
+    else:
+        cascade.append(("devtoolbox", False))
+        cascade.append(("pollinations", True))
+    if ("pollinations", True) not in cascade:
+        cascade.append(("pollinations", True))
+
+    errors: list[str] = []
+    for prov_id, allow_wait in cascade:
+        if stop_check and stop_check():
+            raise AIProviderError("Cancelled by user.")
+        if prov_id == "pollinations" and allow_wait:
+            wait_s = _get_pollinations_wait()
+            if wait_s > 1.0 and status_cb:
+                status_cb(f"Waiting {wait_s:.0f}s for Pollinations free rate-limit window...")
+        try:
+            temp_cfg = AIConfig(
+                provider=prov_id,
+                model="" if prov_id in ("pollinations", "devtoolbox", "ollama") else config.model,
+                api_key=config.api_key if prov_id == "pollinations" else "",
+                base_url=config.base_url,
+                diversity=config.diversity,
+                batch_size=config.batch_size,
+            )
+            if prov_id == "devtoolbox" and len(fields_subset) > 10:
+                return _generate_chunk_for_fields(
+                    schema=schema,
+                    fields_subset=fields_subset,
+                    user_input=user_input,
+                    count=count,
+                    config=temp_cfg,
+                    overrides=overrides,
+                    start_run_index=start_run_index,
+                    status_cb=status_cb,
+                    stop_check=stop_check,
+                )
+
+            system_msg, user_msg, alias_to_key = build_generation_prompts(
+                schema=schema,
+                user_input=user_input,
+                count=count,
+                diversity=config.diversity,
+                overrides=overrides,
+                start_run_index=start_run_index,
+                fields_subset=fields_subset,
+                dedupe_options=(prov_id != "devtoolbox"),
+            )
+            raw, used_prov, used_model = _invoke_single_provider(
+                prov_id,
+                system_msg,
+                user_msg,
+                temp_cfg,
+                wait_for_cooldown=allow_wait,
+                stop_check=stop_check,
+            )
+            parsed = extract_json_payload(raw)
+            answers = _normalize_batch_response(parsed, count, fields_subset, alias_to_key)
+            return AIGenerationResult(
+                answers_list=answers,
+                provider_used=used_prov,
+                model_used=used_model,
+                is_ai=True,
+                notes=notes,
+            )
+        except Exception as exc:
+            msg = f"{prov_id}: {exc}"
+            errors.append(msg)
+            notes.append(msg)
+
+    raise AIProviderError("All free AI providers failed: " + " | ".join(errors))
+
+
+def generate_answer_batch(
+    schema: FormSchema,
+    user_input: str,
+    count: int,
+    config: AIConfig,
+    overrides: dict[str, Any] | None = None,
+    start_run_index: int = 1,
+    status_cb: Callable[[str], None] | None = None,
+    stop_check: Callable[[], bool] | None = None,
+) -> AIGenerationResult:
+    """Generate `count` context-coherent answer dicts using the configured free AI provider."""
+    overrides = overrides or {}
+    active_fields = [
+        f for f in schema.fields if not (f.key in overrides and overrides[f.key] not in (None, ""))
+    ]
+    if not active_fields:
+        return AIGenerationResult(
+            answers_list=[{} for _ in range(count)],
+            provider_used="overrides_only",
+            model_used="none",
+            is_ai=True,
+            notes=[],
+        )
+
+    # First try generating all active fields together; if count > 1 or >22 fields hits output limits,
+    # also support splitting large forms (>22 fields) into 15-field section chunks cleanly.
+    notes: list[str] = []
+    try:
+        return _generate_chunk_for_fields(
+            schema=schema,
+            fields_subset=active_fields,
+            user_input=user_input,
+            count=count,
+            config=config,
+            overrides=overrides,
+            start_run_index=start_run_index,
+            status_cb=status_cb,
+            stop_check=stop_check,
+        )
+    except AIProviderError as first_err:
+        notes.append(str(first_err))
+        if len(active_fields) > 15 and not first_err.rate_limited:
+            # Split large forms into 15-field slices so small 3B models never truncate output
+            try:
+                merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
+                last_prov, last_model = config.provider, "auto"
+                for start in range(0, len(active_fields), 15):
+                    sub_fields = active_fields[start : start + 15]
+                    sub_res = _generate_chunk_for_fields(
+                        schema=schema,
+                        fields_subset=sub_fields,
+                        user_input=user_input,
+                        count=count,
+                        config=config,
+                        overrides=overrides,
+                        start_run_index=start_run_index,
+                        status_cb=status_cb,
+                        stop_check=stop_check,
+                    )
+                    last_prov, last_model = sub_res.provider_used, sub_res.model_used
+                    for i in range(count):
+                        merged_runs[i].update(sub_res.answers_list[i])
+                return AIGenerationResult(
+                    answers_list=merged_runs,
+                    provider_used=last_prov,
+                    model_used=last_model,
+                    is_ai=True,
+                    notes=notes,
+                )
+            except AIProviderError as split_err:
+                notes.append(str(split_err))
+
+        if config.allow_heuristic_fallback:
+            notes.append("All AI providers failed/rate-limited; used explicit offline heuristic fallback.")
+            return AIGenerationResult(
+                answers_list=heuristic_fallback_answers(schema, count, start_run_index),
+                provider_used="heuristic_fallback",
+                model_used="local_rules",
+                is_ai=False,
+                notes=notes,
+            )
+
+        raise AIProviderError(" | ".join(notes))
+
+
+def repair_answers_with_ai(
+    schema: FormSchema,
+    previous_answers: dict[str, Any],
+    google_errors: list[str],
+    user_input: str,
+    config: AIConfig,
+    stop_check: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Ask the AI model to repair answers after Google Forms returned validation errors."""
+    if config.provider == "pool":
+        active = [p for p in config.api_pool if p.enabled]
+        if active:
+            chosen = min(active, key=lambda p: _get_pool_wait(p))
+            repair_cfg = AIConfig(
+                provider=chosen.provider,
+                model=chosen.model,
+                api_key=chosen.api_key,
+                base_url=chosen.base_url,
+            )
+            return repair_answers_with_ai(
+                schema, previous_answers, google_errors, user_input, repair_cfg, stop_check=stop_check
+            )
+
+    prov_to_use = config.provider if config.provider not in ("auto", "pool") else "devtoolbox"
+    merged = dict(previous_answers)
+    # Chunk repair fields for DevToolbox so 30+ field forms never truncate JSON output
+    step_size = 10 if prov_to_use == "devtoolbox" else len(schema.fields) or 1
+    for start in range(0, len(schema.fields), step_size):
+        slice_fields = schema.fields[start : start + step_size]
+        _, compact_fields, alias_to_key = _compact_fields_payload(
+            schema, slice_fields, dedupe_options=False
+        )
+        key_to_alias = {v: k for k, v in alias_to_key.items()}
+        prev_aliased = {
+            key_to_alias[f.key]: previous_answers[f.key]
+            for f in slice_fields
+            if f.key in previous_answers
+        }
+        system_msg = (
+            "You fix Google Form answer JSON objects after a server validation error. "
+            "Output ONLY valid raw JSON mapping each field key 'k' to corrected values."
+        )
+        user_msg = (
+            f"User input: {user_input[:240]}\n"
+            f"Validation errors: {json.dumps(google_errors, ensure_ascii=False)}\n"
+            f"Fields: {json.dumps(compact_fields, ensure_ascii=False)}\n"
+            f"Previous answers: {json.dumps(prev_aliased, ensure_ascii=False)}\n"
+            "Return ONLY the corrected JSON object."
+        )
+        raw, _, _ = _invoke_single_provider(
+            prov_to_use,
+            system_msg,
+            user_msg,
+            AIConfig(
+                provider=prov_to_use,
+                model="" if config.provider == "auto" else config.model,
+                api_key=config.api_key,
+                base_url=config.base_url,
+            ),
+            wait_for_cooldown=True,
+            stop_check=stop_check,
+        )
+        parsed = extract_json_payload(raw)
+        repaired_slice = _normalize_batch_response(parsed, 1, slice_fields, alias_to_key)[0]
+        merged.update(repaired_slice)
+    return merged
+
+
+def test_ai_provider(config: AIConfig) -> dict[str, Any]:
+    """Run a quick connectivity and JSON generation check against the selected AI provider or pool."""
+    sys_msg = 'Output ONLY valid JSON: {"ok": true, "greeting": "hello"}.'
+    usr_msg = 'Return {"ok": true, "greeting": "hello"}.'
+    if config.provider == "pool":
+        active = [p for p in config.api_pool if p.enabled]
+        if not active:
+            raise AIProviderError("Add and enable at least one API entry in the pool.")
+        results: list[dict[str, Any]] = []
+        ok_count = 0
+        for p in active:
+            sub_cfg = AIConfig(
+                provider=p.provider,
+                model=p.model,
+                api_key=p.api_key,
+                base_url=p.base_url,
+            )
+            try:
+                raw, prov, model_used = _invoke_single_provider(
+                    p.provider, sys_msg, usr_msg, sub_cfg, wait_for_cooldown=False
+                )
+                extract_json_payload(raw)
+                ok_count += 1
+                results.append({"name": p.display_name(), "ok": True, "provider": prov, "model": model_used})
+            except Exception as exc:
+                results.append({"name": p.display_name(), "ok": False, "error": str(exc)})
+        if ok_count == 0:
+            summary = " | ".join(f"{r['name']}: {r['error']}" for r in results)
+            raise AIProviderError(summary)
+        return {
+            "ok": True,
+            "provider": "pool",
+            "model": f"{ok_count}/{len(active)} ready",
+            "results": results,
+        }
+
+    if config.provider == "auto":
+        candidates: list[str] = []
+        if list_ollama_models(config.base_url or "http://localhost:11434"):
+            candidates.append("ollama")
+        if _get_pollinations_wait() <= 0.5:
+            candidates.append("pollinations")
+        candidates.append("devtoolbox")
+        errors: list[str] = []
+        for prov_id in candidates:
+            try:
+                raw, prov, model_used = _invoke_single_provider(
+                    prov_id, sys_msg, usr_msg, config, wait_for_cooldown=False
+                )
+                parsed = extract_json_payload(raw)
+                return {
+                    "ok": True,
+                    "provider": prov,
+                    "model": model_used,
+                    "sample": parsed,
+                }
+            except Exception as exc:
+                errors.append(f"{prov_id}: {exc}")
+        raise AIProviderError(" | ".join(errors))
+
+    raw, prov, model_used = _invoke_single_provider(
+        config.provider, sys_msg, usr_msg, config, wait_for_cooldown=False
+    )
+    parsed = extract_json_payload(raw)
+    return {
+        "ok": True,
+        "provider": prov,
+        "model": model_used,
+        "sample": parsed,
+    }

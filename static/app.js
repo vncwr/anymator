@@ -1,0 +1,1272 @@
+const PRESETS = {
+  student:
+    "Undergraduate students answering a campus survey with realistic, consistent major, year level, and open comments.",
+  positive:
+    "Satisfied respondents giving high ratings (4-5/5) with concise, concrete positive comments.",
+  balanced:
+    "Diverse respondents mixing positive, neutral, and mildly critical views with natural variation.",
+  qa:
+    "QA verification profiles exercising varied valid options, dates/times, and boundary numbers inside validation rules.",
+};
+
+const state = {
+  providers: [],
+  ollamaModels: [],
+  inspectedForms: [],
+  overridesByUrl: {},
+  apiPool: [],
+  accessKey: "",
+  keyRecord: null,
+  running: false,
+  stopRequested: false,
+  abortControllers: [],
+  runRecords: [],
+};
+
+const els = {
+  healthBadge: document.getElementById("healthBadge"),
+  authHeaderPill: document.getElementById("authHeaderPill"),
+  themeToggleBtn: document.getElementById("themeToggleBtn"),
+  accessKeyInput: document.getElementById("accessKeyInput"),
+  verifyKeyBtn: document.getElementById("verifyKeyBtn"),
+  toggleKeyReqBtn: document.getElementById("toggleKeyReqBtn"),
+  requestKeyDrawer: document.getElementById("requestKeyDrawer"),
+  requestKeyLabel: document.getElementById("requestKeyLabel"),
+  requestKeyBtn: document.getElementById("requestKeyBtn"),
+  generatedKeyBox: document.getElementById("generatedKeyBox"),
+  keyStatusBanner: document.getElementById("keyStatusBanner"),
+  formUrls: document.getElementById("formUrls"),
+  runsPerForm: document.getElementById("runsPerForm"),
+  concurrency: document.getElementById("concurrency"),
+  delaySeconds: document.getElementById("delaySeconds"),
+  jitterSeconds: document.getElementById("jitterSeconds"),
+  dryRunToggle: document.getElementById("dryRunToggle"),
+  userInput: document.getElementById("userInput"),
+  diversityMode: document.getElementById("diversityMode"),
+  batchSize: document.getElementById("batchSize"),
+  aiProvider: document.getElementById("aiProvider"),
+  providerDesc: document.getElementById("providerDesc"),
+  providerExtraGroup: document.getElementById("providerExtraGroup"),
+  aiModel: document.getElementById("aiModel"),
+  ollamaModelsList: document.getElementById("ollamaModelsList"),
+  aiApiKey: document.getElementById("aiApiKey"),
+  apiKeyGroup: document.getElementById("apiKeyGroup"),
+  aiBaseUrl: document.getElementById("aiBaseUrl"),
+  baseUrlGroup: document.getElementById("baseUrlGroup"),
+  apiPoolGroup: document.getElementById("apiPoolGroup"),
+  poolRows: document.getElementById("poolRows"),
+  addPoolApiBtn: document.getElementById("addPoolApiBtn"),
+  allowFallbackToggle: document.getElementById("allowFallbackToggle"),
+  testAiBtn: document.getElementById("testAiBtn"),
+  aiTestResult: document.getElementById("aiTestResult"),
+  inspectBtn: document.getElementById("inspectBtn"),
+  previewBtn: document.getElementById("previewBtn"),
+  startBtn: document.getElementById("startBtn"),
+  stopBtn: document.getElementById("stopBtn"),
+  inspectorEmpty: document.getElementById("inspectorEmpty"),
+  inspectorContent: document.getElementById("inspectorContent"),
+  previewEmpty: document.getElementById("previewEmpty"),
+  previewContent: document.getElementById("previewContent"),
+  jobStatus: document.getElementById("jobStatus"),
+  jobProgressText: document.getElementById("jobProgressText"),
+  jobSuccessCount: document.getElementById("jobSuccessCount"),
+  jobFailCount: document.getElementById("jobFailCount"),
+  progressBar: document.getElementById("progressBar"),
+  liveLog: document.getElementById("liveLog"),
+  runRecords: document.getElementById("runRecords"),
+  exportJsonBtn: document.getElementById("exportJsonBtn"),
+  exportCsvBtn: document.getElementById("exportCsvBtn"),
+};
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function applyTheme(theme) {
+  const mode = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = mode;
+  els.themeToggleBtn.textContent = mode === "light" ? "Dark" : "Light";
+  try {
+    localStorage.setItem("gform_theme", mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function initTheme() {
+  let saved = "dark";
+  try {
+    saved = localStorage.getItem("gform_theme") || "dark";
+  } catch {
+    saved = "dark";
+  }
+  applyTheme(saved);
+}
+
+function parseUrls() {
+  return els.formUrls.value
+    .split(/\r?\n/)
+    .map((u) => u.trim())
+    .filter(Boolean);
+}
+
+function setHealth(ok, label) {
+  els.healthBadge.className = `status-tag ${ok ? "is-ok" : "is-err"}`;
+  const txt = els.healthBadge.querySelector(".status-text");
+  if (txt) txt.textContent = label;
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-pane").forEach((pane) => {
+    pane.classList.toggle("active", pane.id === `tab-${tabName}`);
+  });
+}
+
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (state.accessKey) {
+    headers["X-Access-Key"] = state.accessKey;
+  }
+  return headers;
+}
+
+function updateKeyUI(rec, errorMsg = "") {
+  state.keyRecord = rec || null;
+  if (!state.accessKey) {
+    els.authHeaderPill.className = "pill";
+    els.authHeaderPill.textContent = "Locked";
+    els.keyStatusBanner.className = "micro-note";
+    els.keyStatusBanner.textContent = errorMsg || "Enter an authorized key or request one for admin approval.";
+    return;
+  }
+  if (!rec) {
+    els.authHeaderPill.className = "pill pill-err";
+    els.authHeaderPill.textContent = "Invalid Key";
+    els.keyStatusBanner.className = "inline-note is-err";
+    els.keyStatusBanner.textContent = errorMsg || "Invalid access key.";
+    return;
+  }
+
+  const quotaStr = rec.max_runs > 0 ? `${rec.runs_used}/${rec.max_runs} runs` : `${rec.runs_used} runs`;
+  if (rec.status === "active") {
+    els.authHeaderPill.className = "pill pill-ok";
+    els.authHeaderPill.textContent = `${rec.key_prefix} · ${quotaStr}`;
+    els.keyStatusBanner.className = "inline-note is-ok";
+    els.keyStatusBanner.textContent = `Authorized (${rec.label || rec.key_prefix}) · ${quotaStr} · max ${rec.max_ips || "∞"} IP(s)`;
+  } else if (rec.status === "pending") {
+    els.authHeaderPill.className = "pill pill-warn";
+    els.authHeaderPill.textContent = "Pending Approval";
+    els.keyStatusBanner.className = "inline-note is-warn";
+    els.keyStatusBanner.textContent = `Key ${rec.key_prefix} is pending admin authorization. Ask admin to approve it, then click Verify.`;
+  } else {
+    els.authHeaderPill.className = "pill pill-err";
+    els.authHeaderPill.textContent = "Revoked";
+    els.keyStatusBanner.className = "inline-note is-err";
+    els.keyStatusBanner.textContent = `Key ${rec.key_prefix} was revoked by admin.`;
+  }
+}
+
+async function verifyCurrentKey(silent = false) {
+  const k = els.accessKeyInput.value.trim();
+  state.accessKey = k;
+  saveLocalSettings();
+  if (!k) {
+    updateKeyUI(null);
+    return false;
+  }
+  try {
+    const res = await fetch("/api/keys/status", { headers: authHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      updateKeyUI(null, data.error || "Invalid key.");
+      return false;
+    }
+    updateKeyUI(data.record);
+    return Boolean(data.authorized);
+  } catch (err) {
+    if (!silent) {
+      updateKeyUI(null, `Network error: ${err}`);
+    }
+    return false;
+  }
+}
+
+function getAiPayload() {
+  return {
+    provider: els.aiProvider.value,
+    model: els.aiModel.value.trim(),
+    api_key: els.aiApiKey.value.trim(),
+    base_url: els.aiBaseUrl.value.trim(),
+    diversity: els.diversityMode.value,
+    batch_size: Number(els.batchSize.value || 4),
+    allow_heuristic_fallback: els.allowFallbackToggle.checked,
+    api_pool: state.apiPool,
+  };
+}
+
+function saveLocalSettings() {
+  try {
+    localStorage.setItem(
+      "gform_automator_prefs",
+      JSON.stringify({
+        access_key: els.accessKeyInput.value.trim(),
+        provider: els.aiProvider.value,
+        model: els.aiModel.value,
+        base_url: els.aiBaseUrl.value,
+        api_key: els.aiApiKey.value,
+        concurrency: els.concurrency.value,
+        diversity: els.diversityMode.value,
+        batch_size: els.batchSize.value,
+        allow_fallback: els.allowFallbackToggle.checked,
+        api_pool: state.apiPool,
+      })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadLocalSettings() {
+  try {
+    const raw = localStorage.getItem("gform_automator_prefs");
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (saved.access_key) {
+      els.accessKeyInput.value = saved.access_key;
+      state.accessKey = saved.access_key;
+    }
+    if (saved.provider) els.aiProvider.value = saved.provider;
+    if (saved.model !== undefined) els.aiModel.value = saved.model;
+    if (saved.base_url !== undefined) els.aiBaseUrl.value = saved.base_url;
+    if (saved.api_key !== undefined) els.aiApiKey.value = saved.api_key;
+    if (saved.concurrency) els.concurrency.value = saved.concurrency;
+    if (saved.diversity) els.diversityMode.value = saved.diversity;
+    if (saved.batch_size) els.batchSize.value = saved.batch_size;
+    if (saved.allow_fallback !== undefined) {
+      els.allowFallbackToggle.checked = Boolean(saved.allow_fallback);
+    }
+    if (Array.isArray(saved.api_pool)) {
+      state.apiPool = saved.api_pool;
+    }
+  } catch {
+    // Ignore malformed prefs
+  }
+}
+
+function defaultModelFor(providerId) {
+  const found = state.providers.find((p) => p.id === providerId);
+  return found ? found.default_model || "" : "";
+}
+
+function renderPoolRows() {
+  const poolOptions = state.providers.filter((p) => p.id !== "auto" && p.id !== "pool");
+  els.poolRows.innerHTML = "";
+  state.apiPool.forEach((entry, idx) => {
+    const row = document.createElement("div");
+    row.className = "pool-row";
+    const needsKey = !["devtoolbox", "ollama"].includes(entry.provider);
+    const needsUrl = ["ollama", "custom"].includes(entry.provider);
+    const optsHtml = poolOptions
+      .map(
+        (p) =>
+          `<option value="${esc(p.id)}" ${entry.provider === p.id ? "selected" : ""}>${esc(
+            p.name
+          )}</option>`
+      )
+      .join("");
+    row.innerHTML = `
+      <div class="pool-row-head">
+        <input type="checkbox" class="pool-enabled" ${entry.enabled !== false ? "checked" : ""} title="Enable entry">
+        <select class="pool-provider">${optsHtml}</select>
+        <button type="button" class="pool-icon-btn pool-test" title="Test this API">Test</button>
+        <button type="button" class="pool-icon-btn pool-remove" title="Remove">×</button>
+      </div>
+      <div class="pool-row-grid">
+        <input type="text" class="pool-model" value="${esc(entry.model || "")}" placeholder="${esc(
+      defaultModelFor(entry.provider) || "model"
+    )}">
+        <input type="password" class="pool-key" value="${esc(entry.api_key || "")}" placeholder="${
+      needsKey ? "API key" : "No key needed"
+    }" ${needsKey ? "" : "disabled"}>
+      </div>
+      ${
+        needsUrl
+          ? `<input type="text" class="pool-url" value="${esc(
+              entry.base_url || (entry.provider === "ollama" ? "http://localhost:11434" : "")
+            )}" placeholder="Base URL">`
+          : ""
+      }
+    `;
+
+    row.querySelector(".pool-enabled").addEventListener("change", (e) => {
+      state.apiPool[idx].enabled = e.target.checked;
+      saveLocalSettings();
+    });
+    row.querySelector(".pool-provider").addEventListener("change", (e) => {
+      state.apiPool[idx].provider = e.target.value;
+      if (e.target.value === "ollama" && !state.apiPool[idx].base_url) {
+        state.apiPool[idx].base_url = "http://localhost:11434";
+      }
+      renderPoolRows();
+      saveLocalSettings();
+    });
+    row.querySelector(".pool-model").addEventListener("input", (e) => {
+      state.apiPool[idx].model = e.target.value.trim();
+      saveLocalSettings();
+    });
+    row.querySelector(".pool-key").addEventListener("input", (e) => {
+      state.apiPool[idx].api_key = e.target.value.trim();
+      saveLocalSettings();
+    });
+    const urlInput = row.querySelector(".pool-url");
+    if (urlInput) {
+      urlInput.addEventListener("input", (e) => {
+        state.apiPool[idx].base_url = e.target.value.trim();
+        saveLocalSettings();
+      });
+    }
+    row.querySelector(".pool-remove").addEventListener("click", () => {
+      state.apiPool.splice(idx, 1);
+      renderPoolRows();
+      saveLocalSettings();
+    });
+    row.querySelector(".pool-test").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "...";
+      try {
+        const res = await fetch("/api/providers/test", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify(state.apiPool[idx]),
+        });
+        const data = await res.json();
+        els.aiTestResult.className = `inline-note ${data.ok ? "is-ok" : "is-err"}`;
+        els.aiTestResult.textContent = data.ok
+          ? `Connected: ${data.provider} (${data.model})`
+          : `Failed: ${data.error}`;
+        els.aiTestResult.classList.remove("hidden");
+      } catch (err) {
+        els.aiTestResult.className = "inline-note is-err";
+        els.aiTestResult.textContent = `Error: ${err}`;
+        els.aiTestResult.classList.remove("hidden");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Test";
+      }
+    });
+    els.poolRows.appendChild(row);
+  });
+}
+
+function updateProviderUI() {
+  const pid = els.aiProvider.value;
+  const info = state.providers.find((p) => p.id === pid);
+  if (info) {
+    let desc = info.description;
+    if (pid === "ollama") {
+      desc = state.ollamaModels.length
+        ? `Local models detected: ${state.ollamaModels.join(", ")}`
+        : "Ollama not detected on localhost:11434.";
+    }
+    els.providerDesc.textContent = desc;
+    els.aiModel.placeholder = info.default_model || "default";
+  }
+
+  const isPool = pid === "pool";
+  els.apiPoolGroup.classList.toggle("hidden", !isPool);
+  if (isPool && state.apiPool.length === 0) {
+    state.apiPool = [
+      { provider: "groq", model: "llama-3.1-8b-instant", api_key: "", base_url: "", enabled: true },
+      { provider: "gemini", model: "gemini-2.5-flash", api_key: "", base_url: "", enabled: true },
+      { provider: "devtoolbox", model: "llama-3.2-3b-instruct", api_key: "", base_url: "", enabled: true },
+    ];
+  }
+  if (isPool) {
+    renderPoolRows();
+  }
+
+  const showExtras = pid !== "auto" && !isPool;
+  els.providerExtraGroup.classList.toggle("hidden", !showExtras);
+
+  const showBaseUrl = !isPool && (pid === "ollama" || pid === "custom");
+  els.baseUrlGroup.classList.toggle("hidden", !showBaseUrl);
+  if (pid === "ollama" && !els.aiBaseUrl.value) {
+    els.aiBaseUrl.value = "http://localhost:11434";
+  }
+
+  const hideKey = isPool || pid === "devtoolbox" || pid === "ollama" || pid === "auto";
+  els.apiKeyGroup.classList.toggle("hidden", hideKey);
+  saveLocalSettings();
+}
+
+async function initBackend() {
+  initTheme();
+  try {
+    const [provRes, healthRes] = await Promise.all([fetch("/api/providers"), fetch("/api/health")]);
+    const data = await provRes.json();
+    const health = await healthRes.json();
+    state.providers = data.providers || [];
+    state.ollamaModels = data.ollama_models || [];
+
+    els.aiProvider.innerHTML = state.providers
+      .map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
+      .join("");
+
+    els.ollamaModelsList.innerHTML = state.ollamaModels
+      .map((m) => `<option value="${esc(m)}"></option>`)
+      .join("");
+
+    loadLocalSettings();
+    updateProviderUI();
+    await verifyCurrentKey(true);
+    setHealth(true, health.vercel ? `Ready · ${health.storage}` : state.ollamaModels.length ? "Ready · Ollama" : "Ready");
+  } catch {
+    setHealth(false, "Offline");
+  }
+}
+
+function setOverride(url, key, val) {
+  if (!state.overridesByUrl[url]) state.overridesByUrl[url] = {};
+  if (val === "") {
+    delete state.overridesByUrl[url][key];
+  } else {
+    state.overridesByUrl[url][key] = val;
+  }
+}
+
+function renderOverrideInput(url, field) {
+  const existing = (state.overridesByUrl[url] && state.overridesByUrl[url][field.key]) || "";
+  const selectable = (field.options || []).filter((o) => !o.is_other);
+
+  if (
+    [2, 3, 5, 18].includes(field.raw_type) ||
+    (field.raw_type === 7 && !field.is_checkbox_grid)
+  ) {
+    const opts = selectable
+      .map(
+        (o) =>
+          `<option value="${esc(o.label)}" ${existing === o.label ? "selected" : ""}>${esc(
+            o.label
+          )}</option>`
+      )
+      .join("");
+    const skipOpt = !field.required
+      ? `<option value="__SKIP__" ${existing === "__SKIP__" ? "selected" : ""}>Skip optional</option>`
+      : "";
+    return `
+      <select class="override-input" data-url="${esc(url)}" data-key="${esc(field.key)}">
+        <option value="">Auto (AI)</option>
+        ${skipOpt}
+        ${opts}
+      </select>
+    `;
+  }
+
+  return `
+    <input
+      type="text"
+      class="override-input"
+      data-url="${esc(url)}"
+      data-key="${esc(field.key)}"
+      value="${esc(existing)}"
+      placeholder="${
+        field.raw_type === 4 || (field.raw_type === 7 && field.is_checkbox_grid)
+          ? "Auto (AI) or comma-separated"
+          : "Auto (AI) or fixed value"
+      }"
+    >
+  `;
+}
+
+function renderInspector(forms) {
+  els.inspectorContent.innerHTML = "";
+  if (!forms.length) {
+    els.inspectorEmpty.classList.remove("hidden");
+    return;
+  }
+  els.inspectorEmpty.classList.add("hidden");
+
+  for (const item of forms) {
+    const card = document.createElement("div");
+    card.className = "form-card";
+
+    if (!item.ok) {
+      card.innerHTML = `
+        <div class="form-card-head">
+          <div>
+            <h3>Unable to parse form</h3>
+            <div class="mono muted-note">${esc(item.url)}</div>
+          </div>
+          <span class="pill pill-err">Error</span>
+        </div>
+        <div class="banner banner-err">${esc(item.error)}</div>
+      `;
+      els.inspectorContent.appendChild(card);
+      continue;
+    }
+
+    const s = item.schema;
+    const blockersHtml = s.blockers.length
+      ? `<div class="banner banner-err"><strong>Blocked:</strong> ${esc(s.blockers.join(" | "))}</div>`
+      : "";
+    const warningsHtml = s.warnings.length
+      ? `<div class="banner banner-warn">${esc(s.warnings.join(" | "))}</div>`
+      : "";
+
+    const pagesHtml = s.pages
+      .map((p) => {
+        const nextLabel =
+          p.default_next_page < 0 ? "Submit" : `Next → P${p.default_next_page + 1}`;
+        const fieldsHtml = p.fields
+          .map((f) => {
+            const optsHtml = f.options.length
+              ? `<div class="options-wrap">${f.options
+                  .map(
+                    (o) =>
+                      `<span class="option-chip">${
+                        o.is_other ? "Other" : esc(o.label)
+                      }${
+                        o.next_page_index !== null && o.next_page_index !== undefined
+                          ? o.next_page_index < 0
+                            ? " → Submit"
+                            : ` → P${o.next_page_index + 1}`
+                          : ""
+                      }</span>`
+                  )
+                  .join("")}</div>`
+              : "";
+            const valHtml = f.validation
+              ? `<span class="pill pill-warn">${esc(f.validation.description)}</span>`
+              : "";
+            return `
+              <div class="field-item">
+                <div class="field-top">
+                  <div class="field-title">${esc(f.display_title)}</div>
+                  <div class="badges">
+                    <span class="pill pill-accent">${esc(f.type_name)}</span>
+                    ${f.required ? '<span class="pill pill-err">Required</span>' : ""}
+                    ${valHtml}
+                    <span class="pill mono">${esc(f.key)}</span>
+                  </div>
+                </div>
+                ${f.description ? `<div class="muted-note">${esc(f.description)}</div>` : ""}
+                ${optsHtml}
+                <div class="override-row">
+                  <span class="muted-note">Override</span>
+                  ${renderOverrideInput(item.url, f)}
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+        return `
+          <div class="page-block">
+            <div class="page-head">
+              <strong>Page ${p.index + 1} · ${esc(p.title)}</strong>
+              <span class="pill">${esc(nextLabel)}</span>
+            </div>
+            ${p.description ? `<p class="micro-note">${esc(p.description)}</p>` : ""}
+            ${fieldsHtml || '<div class="muted-note">No inputs in this section.</div>'}
+          </div>
+        `;
+      })
+      .join("");
+
+    card.innerHTML = `
+      <div class="form-card-head">
+        <div>
+          <h3>${esc(s.title)}</h3>
+          <div class="mono muted-note">${esc(s.resolved_url)}</div>
+        </div>
+        <div class="badges">
+          <span class="pill pill-ok">${s.page_count} page(s)</span>
+          <span class="pill">${s.field_count} field(s)</span>
+          <span class="pill">${esc(s.email_mode_name)}</span>
+        </div>
+      </div>
+      ${s.description ? `<p class="micro-note">${esc(s.description)}</p>` : ""}
+      ${blockersHtml}
+      ${warningsHtml}
+      ${pagesHtml}
+    `;
+    els.inspectorContent.appendChild(card);
+  }
+
+  els.inspectorContent.querySelectorAll(".override-input").forEach((input) => {
+    input.addEventListener("change", (e) => {
+      setOverride(e.target.dataset.url, e.target.dataset.key, e.target.value.trim());
+    });
+  });
+}
+
+function renderPreviews(data) {
+  els.previewEmpty.classList.add("hidden");
+  els.previewContent.innerHTML = "";
+
+  const header = document.createElement("div");
+  header.className = "banner";
+  header.innerHTML = `Generated ${data.previews.length} preview(s) for <strong>${esc(
+    data.schema.title
+  )}</strong> via <strong>${esc(data.provider)}</strong> (<span class="mono">${esc(
+    data.model
+  )}</span>)${data.is_ai ? "" : " · Heuristic fallback"}.`;
+  els.previewContent.appendChild(header);
+
+  data.previews.forEach((p, idx) => {
+    const card = document.createElement("details");
+    card.className = "run-card";
+    card.open = true;
+    const rows = Object.entries(p.readable_answers)
+      .map(
+        ([k, v]) =>
+          `<tr><th>${esc(k)}</th><td>${esc(
+            Array.isArray(v) ? v.join(", ") : String(v)
+          )}</td></tr>`
+      )
+      .join("");
+    card.innerHTML = `
+      <summary>
+        <strong>Sample #${idx + 1}</strong>
+        <span class="pill mono">pages: ${esc(p.page_history.join(","))}</span>
+      </summary>
+      <table class="kv-table"><tbody>${rows}</tbody></table>
+    `;
+    els.previewContent.appendChild(card);
+  });
+}
+
+function appendLog(level, message) {
+  const line = document.createElement("div");
+  line.className = `log-line log-${level || "info"}`;
+  const ts = new Date().toLocaleTimeString();
+  line.textContent = `[${ts}] ${message}`;
+  els.liveLog.appendChild(line);
+  els.liveLog.scrollTop = els.liveLog.scrollHeight;
+}
+
+function appendRunRecord(rec) {
+  const card = document.createElement("details");
+  card.className = "run-card";
+
+  const badgeClass =
+    rec.status === "submitted" || rec.status === "preview"
+      ? "pill-ok"
+      : rec.status === "blocked"
+      ? "pill-warn"
+      : "pill-err";
+
+  const rows = Object.entries(rec.readable_answers || {})
+    .map(
+      ([k, v]) =>
+        `<tr><th>${esc(k)}</th><td>${esc(
+          Array.isArray(v) ? v.join(", ") : String(v)
+        )}</td></tr>`
+    )
+    .join("");
+
+  const errorsHtml =
+    rec.errors && rec.errors.length
+      ? `<div class="banner banner-err" style="margin-top:8px">${esc(rec.errors.join(" | "))}</div>`
+      : "";
+
+  card.innerHTML = `
+    <summary>
+      <div>
+        <strong>#${rec.run_index}</strong>
+        <span class="muted-note">· ${esc(rec.form_title)}</span>
+      </div>
+      <div class="badges">
+        <span class="pill ${badgeClass}">${esc(rec.status)}</span>
+        <span class="pill">${esc(rec.provider)} / ${esc(rec.model)}</span>
+        <span class="pill mono">P:${esc((rec.page_history || []).join(","))}</span>
+      </div>
+    </summary>
+    <div class="micro-note" style="margin-top:6px">${esc(rec.message)}</div>
+    ${errorsHtml}
+    ${rows ? `<table class="kv-table"><tbody>${rows}</tbody></table>` : ""}
+  `;
+  els.runRecords.prepend(card);
+}
+
+function setRunningState(running) {
+  state.running = running;
+  els.startBtn.classList.toggle("hidden", running);
+  els.stopBtn.classList.toggle("hidden", !running);
+  els.inspectBtn.disabled = running;
+  els.previewBtn.disabled = running;
+}
+
+function computeClientBatchSize(schema, aiCfg) {
+  const req = Math.max(1, Math.min(8, Number(aiCfg.batch_size || 4)));
+  const nFields = schema.field_count || (schema.fields ? schema.fields.length : 10);
+  if (aiCfg.provider === "pool") {
+    const active = (aiCfg.api_pool || []).filter((p) => p.enabled !== false);
+    if (active.length && active.every((p) => ["groq", "gemini", "openrouter", "custom"].includes(p.provider))) {
+      return nFields <= 25 ? req : Math.min(req, 3);
+    }
+    if (active.length && active.every((p) => p.provider === "devtoolbox") && nFields > 20) {
+      return 1;
+    }
+    return nFields > 12 ? Math.min(req, 2) : req;
+  }
+  if (["groq", "gemini", "openrouter", "custom"].includes(aiCfg.provider)) {
+    return nFields <= 25 ? req : Math.min(req, 3);
+  }
+  if (nFields > 20) return 1;
+  if (nFields > 12) return Math.min(req, 2);
+  return req;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (ms <= 0) return resolve();
+    const timer = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true }
+      );
+    }
+  });
+}
+
+els.themeToggleBtn.addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  applyTheme(next);
+});
+
+els.toggleKeyReqBtn.addEventListener("click", () => {
+  els.requestKeyDrawer.classList.toggle("hidden");
+});
+
+els.verifyKeyBtn.addEventListener("click", () => verifyCurrentKey(false));
+els.accessKeyInput.addEventListener("change", () => verifyCurrentKey(false));
+
+els.requestKeyBtn.addEventListener("click", async () => {
+  els.requestKeyBtn.disabled = true;
+  try {
+    const res = await fetch("/api/keys/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: els.requestKeyLabel.value.trim() }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      els.generatedKeyBox.className = "inline-note is-err";
+      els.generatedKeyBox.textContent = data.error || "Could not request key.";
+      els.generatedKeyBox.classList.remove("hidden");
+      return;
+    }
+    state.accessKey = data.key;
+    els.accessKeyInput.value = data.key;
+    saveLocalSettings();
+    els.generatedKeyBox.className = "inline-note is-warn";
+    els.generatedKeyBox.innerHTML = `Save this key now: <span class="mono">${esc(
+      data.key
+    )}</span> <button type="button" id="copyGenKeyBtn" class="text-chip">Copy</button>`;
+    els.generatedKeyBox.classList.remove("hidden");
+    const copyBtn = document.getElementById("copyGenKeyBtn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(data.key);
+          copyBtn.textContent = "Copied";
+        } catch {
+          copyBtn.textContent = "Select & Copy";
+        }
+      });
+    }
+    updateKeyUI(data.record);
+  } catch (err) {
+    els.generatedKeyBox.className = "inline-note is-err";
+    els.generatedKeyBox.textContent = `Network error: ${err}`;
+    els.generatedKeyBox.classList.remove("hidden");
+  } finally {
+    els.requestKeyBtn.disabled = false;
+  }
+});
+
+els.aiProvider.addEventListener("change", () => {
+  if (els.aiProvider.value === "pool" && Number(els.concurrency.value || 1) === 1) {
+    els.concurrency.value = "3";
+  }
+  updateProviderUI();
+});
+
+els.addPoolApiBtn.addEventListener("click", () => {
+  state.apiPool.push({
+    provider: "groq",
+    model: "llama-3.1-8b-instant",
+    api_key: "",
+    base_url: "",
+    enabled: true,
+  });
+  renderPoolRows();
+  saveLocalSettings();
+});
+
+[els.aiModel, els.aiBaseUrl, els.aiApiKey, els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle].forEach(
+  (el) => el.addEventListener("change", saveLocalSettings)
+);
+
+document.querySelectorAll(".text-chip[data-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    els.userInput.value = PRESETS[btn.dataset.preset] || "";
+  });
+});
+
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+els.testAiBtn.addEventListener("click", async () => {
+  els.testAiBtn.disabled = true;
+  els.aiTestResult.className = "inline-note";
+  els.aiTestResult.textContent = "Testing connection...";
+  els.aiTestResult.classList.remove("hidden");
+  try {
+    const res = await fetch("/api/providers/test", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(getAiPayload()),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      els.aiTestResult.className = "inline-note is-ok";
+      const details = Array.isArray(data.results)
+        ? " · " + data.results.map((r) => `${r.name}: ${r.ok ? "ok" : "fail"}`).join(", ")
+        : "";
+      els.aiTestResult.textContent = `Connected: ${data.provider} (${data.model})${details}`;
+    } else {
+      els.aiTestResult.className = "inline-note is-err";
+      els.aiTestResult.textContent = `Failed: ${data.error}`;
+      if (res.status === 401 || res.status === 403) verifyCurrentKey(true);
+    }
+  } catch (err) {
+    els.aiTestResult.className = "inline-note is-err";
+    els.aiTestResult.textContent = `Network error: ${err}`;
+  } finally {
+    els.testAiBtn.disabled = false;
+  }
+});
+
+els.inspectBtn.addEventListener("click", async () => {
+  const urls = parseUrls();
+  if (!urls.length) {
+    alert("Enter at least one Form URL.");
+    return;
+  }
+  els.inspectBtn.disabled = true;
+  els.inspectBtn.textContent = "Inspecting...";
+  switchTab("inspector");
+  try {
+    const res = await fetch("/api/inspect", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ urls }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      if (res.status === 401 || res.status === 403) updateKeyUI(state.keyRecord, data.error);
+      alert(data.error || "Failed to inspect forms.");
+      return;
+    }
+    if (data.key) updateKeyUI(data.key);
+    state.inspectedForms = data.forms || [];
+    renderInspector(state.inspectedForms);
+  } catch (err) {
+    alert(`Error inspecting forms: ${err}`);
+  } finally {
+    els.inspectBtn.disabled = false;
+    els.inspectBtn.textContent = "Inspect";
+  }
+});
+
+els.previewBtn.addEventListener("click", async () => {
+  const urls = parseUrls();
+  if (!urls.length) {
+    alert("Enter at least one Form URL.");
+    return;
+  }
+  const targetUrl = urls[0];
+  els.previewBtn.disabled = true;
+  els.previewBtn.textContent = "Generating...";
+  switchTab("preview");
+  try {
+    const res = await fetch("/api/preview", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: targetUrl,
+        user_input: els.userInput.value,
+        overrides: state.overridesByUrl[targetUrl] || {},
+        count: Math.min(2, Number(els.runsPerForm.value || 1)),
+        ai: getAiPayload(),
+      }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      if (res.status === 401 || res.status === 403) updateKeyUI(state.keyRecord, data.error);
+      els.previewEmpty.classList.add("hidden");
+      els.previewContent.innerHTML = `<div class="banner banner-err">${esc(data.error)}</div>`;
+      return;
+    }
+    if (data.key) updateKeyUI(data.key);
+    renderPreviews(data);
+  } catch (err) {
+    alert(`Preview error: ${err}`);
+  } finally {
+    els.previewBtn.disabled = false;
+    els.previewBtn.textContent = "Preview AI";
+  }
+});
+
+els.startBtn.addEventListener("click", async () => {
+  const urls = parseUrls();
+  if (!urls.length) {
+    alert("Enter at least one Form URL.");
+    return;
+  }
+
+  const runsPerForm = Math.max(1, Math.min(500, Number(els.runsPerForm.value || 1)));
+  const concurrency = Math.max(1, Math.min(8, Number(els.concurrency.value || 1)));
+  const delaySec = Math.max(0, Number(els.delaySeconds.value || 0));
+  const jitterSec = Math.max(0, Number(els.jitterSeconds.value || 0));
+  const dryRun = els.dryRunToggle.checked;
+  const aiPayload = getAiPayload();
+  const totalTarget = urls.length * runsPerForm;
+
+  state.stopRequested = false;
+  state.abortControllers = [];
+  state.runRecords = [];
+  els.liveLog.innerHTML = "";
+  els.runRecords.innerHTML = "";
+  els.jobStatus.textContent = dryRun ? "Dry run" : "Running";
+  els.jobProgressText.textContent = `0 / ${totalTarget}`;
+  els.jobSuccessCount.textContent = "0";
+  els.jobFailCount.textContent = "0";
+  els.progressBar.style.width = "0%";
+  els.exportJsonBtn.disabled = true;
+  els.exportCsvBtn.disabled = true;
+  setRunningState(true);
+  switchTab("runner");
+
+  let completed = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let globalIndex = 1;
+
+  function updateProgressUI() {
+    const pct = totalTarget ? Math.round((completed / totalTarget) * 100) : 100;
+    els.progressBar.style.width = `${pct}%`;
+    els.jobProgressText.textContent = `${completed} / ${totalTarget}`;
+    els.jobSuccessCount.textContent = String(succeeded);
+    els.jobFailCount.textContent = String(failed);
+    if (state.runRecords.length > 0) {
+      els.exportJsonBtn.disabled = false;
+      els.exportCsvBtn.disabled = false;
+    }
+  }
+
+  try {
+    appendLog("info", `Inspecting ${urls.length} form(s)...`);
+    const inspRes = await fetch("/api/inspect", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ urls }),
+    });
+    const inspData = await inspRes.json();
+    if (!inspData.ok) {
+      appendLog("error", inspData.error || "Failed to inspect forms.");
+      if (inspRes.status === 401 || inspRes.status === 403) {
+        updateKeyUI(state.keyRecord, inspData.error);
+        verifyCurrentKey(true);
+      }
+      els.jobStatus.textContent = "failed";
+      setRunningState(false);
+      return;
+    }
+    if (inspData.key) updateKeyUI(inspData.key);
+
+    const inspectedList = inspData.forms || [];
+    state.inspectedForms = inspectedList;
+    renderInspector(inspectedList);
+
+    const tasks = [];
+    inspectedList.forEach((item, idx) => {
+      const formIndex = idx + 1;
+      if (!item.ok) {
+        appendLog("error", `[Form ${formIndex}] Parse failed: ${item.error}`);
+        for (let i = 0; i < runsPerForm; i++) {
+          const rec = {
+            run_index: globalIndex++,
+            form_index: formIndex,
+            form_url: item.url,
+            form_title: "Unparsed Form",
+            status: "failed",
+            provider: "none",
+            model: "none",
+            is_ai: false,
+            page_history: [],
+            readable_answers: {},
+            raw_tuples: [],
+            message: item.error,
+            errors: [item.error],
+          };
+          state.runRecords.push(rec);
+          appendRunRecord(rec);
+          completed++;
+          failed++;
+        }
+        updateProgressUI();
+        return;
+      }
+
+      const schema = item.schema;
+      appendLog("info", `[Form ${formIndex}] Parsed "${schema.title}" (${schema.page_count} pages, ${schema.field_count} fields)`);
+      if (schema.is_blocked) {
+        const msg = schema.blockers.join("; ");
+        appendLog("warn", `[Form ${formIndex}] Blocked: ${msg}`);
+        for (let i = 0; i < runsPerForm; i++) {
+          const rec = {
+            run_index: globalIndex++,
+            form_index: formIndex,
+            form_url: item.url,
+            form_title: schema.title,
+            status: "blocked",
+            provider: "none",
+            model: "none",
+            is_ai: false,
+            page_history: [],
+            readable_answers: {},
+            raw_tuples: [],
+            message: msg,
+            errors: schema.blockers,
+          };
+          state.runRecords.push(rec);
+          appendRunRecord(rec);
+          completed++;
+          failed++;
+        }
+        updateProgressUI();
+        return;
+      }
+
+      const chunkSz = computeClientBatchSize(schema, aiPayload);
+      let rem = runsPerForm;
+      while (rem > 0) {
+        const c = Math.min(chunkSz, rem);
+        tasks.push({
+          url: item.url,
+          formIndex,
+          schema,
+          count: c,
+          startRunIndex: globalIndex,
+          overrides: state.overridesByUrl[item.url] || state.overridesByUrl[schema.resolved_url] || {},
+        });
+        globalIndex += c;
+        rem -= c;
+      }
+    });
+
+    if (tasks.length > 0) {
+      const workerCount = Math.min(concurrency, tasks.length);
+      appendLog("info", `Running ${tasks.length} batch chunk(s) across ${workerCount} parallel worker(s)...`);
+      let nextTaskIdx = 0;
+      const haltedForms = new Set();
+
+      async function workerLoop() {
+        while (!state.stopRequested) {
+          const myIdx = nextTaskIdx++;
+          if (myIdx >= tasks.length) break;
+          const task = tasks[myIdx];
+          if (haltedForms.has(task.formIndex)) continue;
+
+          const ctrl = new AbortController();
+          state.abortControllers.push(ctrl);
+
+          try {
+            const res = await fetch("/api/run-chunk", {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              signal: ctrl.signal,
+              body: JSON.stringify({
+                url: task.url,
+                form_index: task.formIndex,
+                schema: task.schema,
+                count: task.count,
+                start_run_index: task.startRunIndex,
+                dry_run: dryRun,
+                user_input: els.userInput.value,
+                overrides: task.overrides,
+                ai: aiPayload,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+              appendLog("error", `[Runs #${task.startRunIndex}..#${task.startRunIndex + task.count - 1}] ${data.error || "Chunk error"}`);
+              if (res.status === 401 || res.status === 403) {
+                state.stopRequested = true;
+                updateKeyUI(state.keyRecord, data.error);
+                verifyCurrentKey(true);
+              }
+              for (let i = 0; i < task.count; i++) {
+                const rec = {
+                  run_index: task.startRunIndex + i,
+                  form_index: task.formIndex,
+                  form_url: task.url,
+                  form_title: task.schema.title,
+                  status: "failed",
+                  provider: aiPayload.provider,
+                  model: aiPayload.model || "auto",
+                  is_ai: false,
+                  page_history: [],
+                  readable_answers: {},
+                  raw_tuples: [],
+                  message: data.error || "Request failed",
+                  errors: [data.error || "Request failed"],
+                };
+                state.runRecords.push(rec);
+                appendRunRecord(rec);
+                completed++;
+                failed++;
+              }
+              updateProgressUI();
+              continue;
+            }
+
+            if (data.key) updateKeyUI(data.key);
+            if (Array.isArray(data.notes)) {
+              data.notes.forEach((n) => appendLog("warn", n));
+            }
+            for (const rec of data.records || []) {
+              state.runRecords.push(rec);
+              appendRunRecord(rec);
+              completed++;
+              if (rec.status === "submitted" || rec.status === "preview") {
+                succeeded++;
+              } else {
+                failed++;
+              }
+            }
+            if (data.halted) {
+              haltedForms.add(task.formIndex);
+              appendLog("warn", `[Form ${task.formIndex}] Halted remaining batches due to target block.`);
+            }
+            updateProgressUI();
+          } catch (err) {
+            if (err.name === "AbortError") break;
+            appendLog("error", `[Runs #${task.startRunIndex}] Network error: ${err}`);
+            for (let i = 0; i < task.count; i++) {
+              const rec = {
+                run_index: task.startRunIndex + i,
+                form_index: task.formIndex,
+                form_url: task.url,
+                form_title: task.schema.title,
+                status: "failed",
+                provider: aiPayload.provider,
+                model: aiPayload.model || "auto",
+                is_ai: false,
+                page_history: [],
+                readable_answers: {},
+                raw_tuples: [],
+                message: String(err),
+                errors: [String(err)],
+              };
+              state.runRecords.push(rec);
+              appendRunRecord(rec);
+              completed++;
+              failed++;
+            }
+            updateProgressUI();
+          }
+
+          if (!dryRun && !state.stopRequested && (delaySec > 0 || jitterSec > 0)) {
+            const waitMs = Math.round((delaySec + Math.random() * jitterSec) * 1000);
+            if (waitMs > 0) await sleepAbortable(waitMs, ctrl.signal);
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: workerCount }, () => workerLoop()));
+    }
+
+    els.jobStatus.textContent = state.stopRequested ? "stopped" : "completed";
+    appendLog("info", `Finished (${els.jobStatus.textContent}): ${succeeded} ok, ${failed} failed.`);
+  } finally {
+    setRunningState(false);
+    updateProgressUI();
+  }
+});
+
+els.stopBtn.addEventListener("click", () => {
+  state.stopRequested = true;
+  state.abortControllers.forEach((c) => {
+    try {
+      c.abort();
+    } catch {
+      // Ignore
+    }
+  });
+  appendLog("warn", "Stopping active requests...");
+});
+
+function downloadBlob(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+els.exportJsonBtn.addEventListener("click", () => {
+  const sorted = [...state.runRecords].sort((a, b) => a.run_index - b.run_index);
+  downloadBlob(
+    `gform-results-${Date.now()}.json`,
+    JSON.stringify({ records: sorted }, null, 2),
+    "application/json;charset=utf-8"
+  );
+});
+
+els.exportCsvBtn.addEventListener("click", () => {
+  const sorted = [...state.runRecords].sort((a, b) => a.run_index - b.run_index);
+  const csvEsc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const lines = [
+    ["run_index", "form_index", "form_title", "form_url", "status", "provider", "model", "page_history", "message", "answers_json", "errors"].join(","),
+    ...sorted.map((r) =>
+      [
+        r.run_index,
+        r.form_index,
+        csvEsc(r.form_title),
+        csvEsc(r.form_url),
+        r.status,
+        r.provider,
+        csvEsc(r.model),
+        csvEsc((r.page_history || []).join(",")),
+        csvEsc(r.message),
+        csvEsc(JSON.stringify(r.readable_answers || {})),
+        csvEsc((r.errors || []).join(" | ")),
+      ].join(",")
+    ),
+  ];
+  downloadBlob(`gform-results-${Date.now()}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
+});
+
+initBackend();
