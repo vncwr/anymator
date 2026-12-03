@@ -10,10 +10,10 @@
 <body>
   <div class="shell">
     <header class="topbar">
-      <div class="brand">
+      <button type="button" id="brandHomeBtn" class="brand brand-btn" title="Back to overview">
         <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-title">GForm Automator</span>
-      </div>
+      </button>
       <div class="topbar-meta">
         <span id="authHeaderPill" class="pill">Locked</span>
         <a href="/admin" class="nav-link">Admin</a>
@@ -25,7 +25,42 @@
       </div>
     </header>
 
-    <main class="workspace">
+    <section id="heroSection" class="hero">
+      <div class="hero-inner">
+        <div class="hero-top">
+          <span class="pill">Google Forms + Next.js Surveys</span>
+          <span id="heroKeyNote" class="micro-note">Access key required to inspect &amp; run</span>
+        </div>
+
+        <h1 class="hero-title">Automate survey inspection and varied AI responses.</h1>
+
+        <p class="hero-sub">
+          Inspect live form schemas with branching logic and validation rules, distribute AI generation across pooled free-tier APIs, and run sequential or parallel batches with dry-run previews.
+        </p>
+
+        <div class="hero-actions">
+          <button type="button" id="openWorkspaceBtn" class="btn btn-primary btn-lg">Open Automator</button>
+          <button type="button" id="heroRequestKeyBtn" class="btn btn-ghost btn-lg">Request Access Key</button>
+        </div>
+
+        <div class="hero-grid">
+          <article class="hero-card">
+            <h2>Schema &amp; Overrides</h2>
+            <p>Auto-detects grids, multi-page paths, required constraints, and Server Actions with per-field pins.</p>
+          </article>
+          <article class="hero-card">
+            <h2>Pooled Parallel AI</h2>
+            <p>Fail over across Groq, Gemini, OpenRouter, Pollinations, and local Ollama automatically on 429 limits.</p>
+          </article>
+          <article class="hero-card">
+            <h2>Access &amp; IP Control</h2>
+            <p>Generate self-service keys, approve users from /admin, enforce single-IP locks, and track run quotas.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <main id="workspaceMain" class="workspace hidden">
       <aside class="sidebar">
         <section class="panel">
           <div id="accessBox" class="auth-box">

@@ -24,6 +24,12 @@ const state = {
 };
 
 const els = {
+  brandHomeBtn: document.getElementById("brandHomeBtn"),
+  heroSection: document.getElementById("heroSection"),
+  workspaceMain: document.getElementById("workspaceMain"),
+  heroKeyNote: document.getElementById("heroKeyNote"),
+  openWorkspaceBtn: document.getElementById("openWorkspaceBtn"),
+  heroRequestKeyBtn: document.getElementById("heroRequestKeyBtn"),
   healthBadge: document.getElementById("healthBadge"),
   authHeaderPill: document.getElementById("authHeaderPill"),
   themeToggleBtn: document.getElementById("themeToggleBtn"),
@@ -137,6 +143,28 @@ function authHeaders(extra = {}) {
   return headers;
 }
 
+function showHero() {
+  els.workspaceMain.classList.add("hidden");
+  els.heroSection.classList.remove("hidden");
+  window.scrollTo({ top: 0 });
+}
+
+function enterWorkspace(openKeyRequest = false) {
+  els.heroSection.classList.add("hidden");
+  els.workspaceMain.classList.remove("hidden");
+  if (openKeyRequest) {
+    els.requestKeyDrawer.classList.remove("hidden");
+    els.requestKeyLabel.focus();
+  }
+  window.scrollTo({ top: 0 });
+}
+
+els.openWorkspaceBtn.addEventListener("click", () => enterWorkspace(false));
+els.heroRequestKeyBtn.addEventListener("click", () => enterWorkspace(true));
+els.brandHomeBtn.addEventListener("click", () => {
+  if (!state.running) showHero();
+});
+
 function updateKeyUI(rec, errorMsg = "") {
   state.keyRecord = rec || null;
   if (!state.accessKey) {
@@ -144,6 +172,7 @@ function updateKeyUI(rec, errorMsg = "") {
     els.authHeaderPill.textContent = "Locked";
     els.keyStatusBanner.className = "micro-note";
     els.keyStatusBanner.textContent = errorMsg || "Enter an authorized key or request one for admin approval.";
+    if (els.heroKeyNote) els.heroKeyNote.textContent = "Access key required to inspect & run";
     return;
   }
   if (!rec) {
@@ -151,6 +180,7 @@ function updateKeyUI(rec, errorMsg = "") {
     els.authHeaderPill.textContent = "Invalid Key";
     els.keyStatusBanner.className = "inline-note is-err";
     els.keyStatusBanner.textContent = errorMsg || "Invalid access key.";
+    if (els.heroKeyNote) els.heroKeyNote.textContent = errorMsg || "Saved key is invalid";
     return;
   }
 
@@ -160,16 +190,19 @@ function updateKeyUI(rec, errorMsg = "") {
     els.authHeaderPill.textContent = `${rec.key_prefix} · ${quotaStr}`;
     els.keyStatusBanner.className = "inline-note is-ok";
     els.keyStatusBanner.textContent = `Authorized (${rec.label || rec.key_prefix}) · ${quotaStr} · max ${rec.max_ips || "∞"} IP(s)`;
+    if (els.heroKeyNote) els.heroKeyNote.textContent = `Key ready (${quotaStr})`;
   } else if (rec.status === "pending") {
     els.authHeaderPill.className = "pill pill-warn";
     els.authHeaderPill.textContent = "Pending Approval";
     els.keyStatusBanner.className = "inline-note is-warn";
     els.keyStatusBanner.textContent = `Key ${rec.key_prefix} is pending admin authorization. Ask admin to approve it, then click Verify.`;
+    if (els.heroKeyNote) els.heroKeyNote.textContent = `Key ${rec.key_prefix} pending admin approval`;
   } else {
     els.authHeaderPill.className = "pill pill-err";
     els.authHeaderPill.textContent = "Revoked";
     els.keyStatusBanner.className = "inline-note is-err";
     els.keyStatusBanner.textContent = `Key ${rec.key_prefix} was revoked by admin.`;
+    if (els.heroKeyNote) els.heroKeyNote.textContent = `Key ${rec.key_prefix} revoked`;
   }
 }
 
