@@ -1419,6 +1419,100 @@ class TestAuthAdminAndVercel(unittest.TestCase):
         self.assertEqual(std_hdrs.get("authorization"), "Bearer sk-std")
         self.assertIn("messages", std_body)
 
+    def test_hybrid_mode_reduces_83_field_survey_and_aligns_scale_polarity(self) -> None:
+        from gform.ai_engine import recommended_batch_size
+
+        desc_likert = [["4 - Always", None, None, None, 0], ["3 - Often", None, None, None, 0], ["2 - Seldom", None, None, None, 0], ["1 - Never", None, None, None, 0]]
+        asc_likert = [["1 - Never", None, None, None, 0], ["2 - Seldom", None, None, None, 0], ["3 - Often", None, None, None, 0], ["4 - Always", None, None, None, 0]]
+        grid_rows = [
+            [2000 + i, desc_likert if i % 2 == 0 else asc_likert, 1, [f"Grid row #{i + 1}"]]
+            for i in range(77)
+        ]
+        raw_items = [
+            [1, "Consent", None, 2, [[1001, [["Yes", None, None, None, 0], ["No", None, -1, None, 0]], 1]]],
+            [2, "Year Level", None, 2, [[1002, [["1st Year", None, None, None, 0], ["2nd Year", None, None, None, 0], ["3rd Year", None, None, None, 0]], 1]]],
+            [3, "Feedback 1", None, 1, [[1003, None, 1]]],
+            [4, "Feedback 2", None, 1, [[1004, None, 1]]],
+            [5, "Feedback 3", None, 0, [[1005, None, 1]]],
+            [6, "Feedback 4", None, 0, [[1006, None, 1]]],
+            [7, "Security Posture Grid", None, 7, grid_rows],
+        ]
+        data = [None, [None, raw_items, None, None, None, None, None, None, "83-Field Hybrid Survey"]]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/hyb/viewform",
+            "https://docs.google.com/forms/d/e/hyb/viewform",
+            _wrap_fb_html(data),
+        )
+        self.assertEqual(len(schema.fields), 83)
+
+        # With Hybrid mode, recommended_batch_size drops effective AI fields to 6 -> full batch_size=4 even on DevToolbox
+        self.assertEqual(recommended_batch_size(schema, AIConfig(provider="devtoolbox", batch_size=4, hybrid_mode=False)), 1)
+        self.assertEqual(recommended_batch_size(schema, AIConfig(provider="devtoolbox", batch_size=4, hybrid_mode=True)), 4)
+
+        seen_prompts: list[str] = []
+
+        def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            seen_prompts.append(usr_m)
+            # Only f0..f5 (6 AI fields) should appear in the prompt — never all 83!
+            self.assertIn('"f5"', usr_m)
+            self.assertNotIn('"f6"', usr_m)
+            rows = [
+                {
+                    "f0": "Yes",
+                    "f1": "2nd Year",
+                    "f2": f"Clear 2FA feedback #{i}",
+                    "f3": f"Fast platform #{i}",
+                    "f4": f"Strong passwords #{i}",
+                    "f5": f"Good alerts #{i}",
+                }
+                for i in range(3)
+            ]
+            return json.dumps(rows), provider_id, "llama-3.1-8b-instant"
+
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke):
+            res = generate_answer_batch(
+                schema,
+                "Positive satisfied students",
+                3,
+                AIConfig(provider="groq", api_key="k1", hybrid_mode=True),
+            )
+
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertEqual(res.provider_used, "groq+hybrid")
+        self.assertTrue(res.is_ai)
+        self.assertEqual(len(res.answers_list), 3)
+        for row in res.answers_list:
+            self.assertEqual(len(row), 83)
+            tuples, _, _ = build_submission_payload(schema, row)
+            self.assertEqual(len([k for k, _ in tuples if k.startswith("entry.")]), 83)
+
+        # Positive prompt should skew both descending and ascending grids toward 3-4 options more than 1-2
+        high_cnt = sum(
+            1
+            for row in res.answers_list
+            for i in range(77)
+            if row[f"entry.{2000 + i}"] in ("3 - Often", "4 - Always")
+        )
+        self.assertGreater(high_cnt, int(3 * 77 * 0.65))
+
+        # Scale-only form finishes without calling any AI provider
+        scale_only_data = [None, [None, [[7, "Scale Only Grid", None, 7, grid_rows[:5]]], None, None, None, None, None, None, "Scale Only"]]
+        scale_schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/so/viewform",
+            "https://docs.google.com/forms/d/e/so/viewform",
+            _wrap_fb_html(scale_only_data),
+        )
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=AssertionError("Should not invoke AI")):
+            so_res = generate_answer_batch(
+                scale_schema,
+                "Balanced",
+                2,
+                AIConfig(provider="auto", hybrid_mode=True),
+            )
+        self.assertEqual(so_res.provider_used, "hybrid_local")
+        self.assertFalse(so_res.is_ai)
+        self.assertEqual(len(so_res.answers_list), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

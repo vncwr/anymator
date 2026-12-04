@@ -142,6 +142,7 @@ class AIConfig:
     diversity: str = "varied"  # "varied" | "consistent"
     batch_size: int = 4
     allow_heuristic_fallback: bool = False
+    hybrid_mode: bool = False
     api_pool: list[APIProfile] = field(default_factory=list)
 
 
@@ -1493,10 +1494,138 @@ def _invoke_single_provider(
     raise AIProviderError(f"Unknown AI provider: {provider_id}")
 
 
+_LIKERT_OPTION_RE = re.compile(
+    r"^(?:\d+(?:\s*[-–:.]\s*.*)?|always|often|sometimes|seldom|rarely|never|"
+    r"strongly\s+agree|agree|neutral|undecided|disagree|strongly\s+disagree|"
+    r"very\s+satisfied|satisfied|dissatisfied|very\s+dissatisfied|"
+    r"excellent|good|fair|poor|very\s+good|high|medium|low|moderate|"
+    r"yes|no|maybe|true|false)$",
+    re.IGNORECASE,
+)
+
+_POS_SCALE_RE = re.compile(
+    r"\b(?:always|strongly\s+agree|very\s+satisfied|satisfied|excellent|very\s+good|very\s+high|high)\b",
+    re.IGNORECASE,
+)
+_NEG_SCALE_RE = re.compile(
+    r"\b(?:never|strongly\s+disagree|very\s+dissatisfied|dissatisfied|poor|very\s+low|low)\b",
+    re.IGNORECASE,
+)
+
+
+def is_hybrid_local_field(field: FormField) -> bool:
+    """True when a field is a non-branching scale/rating/grid or pure Likert MC suited for local persona sampling."""
+    if not field.options:
+        return False
+    if any(o.next_page_index is not None for o in field.options):
+        return False
+    selectable = [o.label for o in field.options if not o.is_other]
+    if not selectable:
+        return False
+    if field.raw_type in (RawItemType.LINEAR_SCALE, RawItemType.RATING, RawItemType.GRID):
+        return True
+    if field.raw_type == RawItemType.MULTIPLE_CHOICE and len(selectable) >= 2:
+        return all(_LIKERT_OPTION_RE.match(lbl.strip()) for lbl in selectable)
+    return False
+
+
+def _ordered_scale_labels(selectable: list[str]) -> list[str]:
+    """Order scale labels from lowest/negative (index 0) to highest/positive (index -1)."""
+    if len(selectable) < 2:
+        return list(selectable)
+    m_first = re.match(r"^\s*(\d+)", selectable[0])
+    m_last = re.match(r"^\s*(\d+)", selectable[-1])
+    if m_first and m_last:
+        n0, n1 = int(m_first.group(1)), int(m_last.group(1))
+        if n0 > n1:
+            return list(reversed(selectable))
+        return list(selectable)
+    if _POS_SCALE_RE.search(selectable[0]) and _NEG_SCALE_RE.search(selectable[-1]):
+        return list(reversed(selectable))
+    return list(selectable)
+
+
+def _detect_prompt_polarity(user_input: str) -> str:
+    low = (user_input or "").lower()
+    if any(w in low for w in ("negative", "dissatisfied", "poor", "very low", "1-2", "1–2", "critical")):
+        if "mixed" not in low and "balanced" not in low:
+            return "negative"
+    if any(w in low for w in ("positive", "satisfied", "favorable", "4-5", "4–5", "high rating")):
+        if "mixed" not in low and "balanced" not in low:
+            return "positive"
+    return "balanced"
+
+
+def _generate_hybrid_local_answers(
+    local_fields: list[FormField],
+    user_input: str,
+    count: int,
+    diversity: str,
+    start_run_index: int,
+) -> tuple[list[dict[str, Any]], str]:
+    """Generate persona-coherent local answers for scales, ratings, and grids aligned with prompt tone."""
+    polarity = _detect_prompt_polarity(user_input)
+    rng = random.Random()
+    rows: list[dict[str, Any]] = []
+    moods: list[str] = []
+
+    for offset in range(count):
+        if polarity == "positive":
+            mood = rng.uniform(0.68, 0.90)
+        elif polarity == "negative":
+            mood = rng.uniform(0.14, 0.36)
+        elif diversity == "varied":
+            center = (0.38, 0.56, 0.72, 0.84)[(start_run_index + offset + rng.randint(0, 3)) % 4]
+            mood = min(0.92, max(0.15, center + rng.uniform(-0.08, 0.08)))
+        else:
+            mood = rng.uniform(0.55, 0.72)
+
+        mood_label = (
+            f"Run #{start_run_index + offset}: positive"
+            if mood >= 0.67
+            else f"Run #{start_run_index + offset}: critical"
+            if mood <= 0.38
+            else f"Run #{start_run_index + offset}: moderate"
+        )
+        moods.append(mood_label)
+
+        row: dict[str, Any] = {}
+        for f in local_fields:
+            selectable = [o.label for o in f.options if not o.is_other]
+            if not selectable:
+                continue
+            low_set = {lbl.strip().lower() for lbl in selectable}
+            if f.is_checkbox_grid or f.raw_type == RawItemType.CHECKBOXES:
+                k = min(len(selectable), rng.randint(1, min(3, len(selectable))))
+                ordered = _ordered_scale_labels(selectable)
+                # Bias checkbox choices lightly toward persona mood while keeping variety
+                weighted_pool = ordered[max(0, len(ordered) // 2) :] if (mood >= 0.68 and len(ordered) >= 3) else ordered
+                if len(weighted_pool) < k:
+                    weighted_pool = ordered
+                row[f.key] = rng.sample(weighted_pool, k)
+            elif len(selectable) == 2 and low_set == {"yes", "no"}:
+                yes_lbl = next(lbl for lbl in selectable if lbl.strip().lower() == "yes")
+                no_lbl = next(lbl for lbl in selectable if lbl.strip().lower() == "no")
+                p_yes = 0.62 if polarity == "positive" else 0.35 if polarity == "negative" else rng.uniform(0.28, 0.58)
+                row[f.key] = yes_lbl if rng.random() < p_yes else no_lbl
+            else:
+                ordered = _ordered_scale_labels(selectable)
+                score = min(0.999, max(0.0, rng.gauss(mood, 0.19)))
+                idx = min(len(ordered) - 1, max(0, int(score * len(ordered))))
+                row[f.key] = ordered[idx]
+        rows.append(row)
+
+    return rows, "; ".join(moods)
+
+
 def recommended_batch_size(schema: FormSchema, config: AIConfig) -> int:
     """Adapt profiles-per-call to field count so free models do not hit payload/output truncation."""
     requested = max(1, min(8, config.batch_size))
-    n_fields = len(schema.fields)
+    n_fields = (
+        max(1, sum(1 for f in schema.fields if not is_hybrid_local_field(f)))
+        if config.hybrid_mode
+        else len(schema.fields)
+    )
     if config.provider == "pool":
         active = [p for p in config.api_pool if p.enabled]
         if active and all(p.provider in ("groq", "gemini", "openrouter", "custom") for p in active):
@@ -1930,14 +2059,58 @@ def generate_answer_batch(
             notes=[],
         )
 
-    # First try generating all active fields together (or via sliced DevToolbox); for monolithic providers,
-    # fall back to 15-field section chunks when >15 fields hits output truncation.
     notes: list[str] = []
+    local_rows: list[dict[str, Any]] | None = None
+    ai_fields = active_fields
+    effective_user_input = user_input
+    hybrid_suffix = ""
+
+    if config.hybrid_mode:
+        local_fields = [f for f in active_fields if is_hybrid_local_field(f)]
+        ai_fields = [f for f in active_fields if not is_hybrid_local_field(f)]
+        if local_fields:
+            local_rows, mood_summary = _generate_hybrid_local_answers(
+                local_fields=local_fields,
+                user_input=user_input,
+                count=count,
+                diversity=config.diversity,
+                start_run_index=start_run_index,
+            )
+            hybrid_suffix = "+hybrid"
+            notes.append(f"Hybrid mode sampled {len(local_fields)} scale/grid field(s) locally.")
+            if mood_summary:
+                base_instr = user_input.strip() or "Generate realistic balanced responses."
+                effective_user_input = f"{base_instr}\n[Hybrid scale/grid alignment: {mood_summary}]"
+            if not ai_fields:
+                fallback_seed = start_run_index + random.randint(0, 999)
+                _enforce_gmail_and_unique_identities(schema, local_rows, overrides=overrides)
+                _apply_nemsu_academic_fallbacks(schema, local_rows, overrides=overrides, start_run_index=fallback_seed)
+                return AIGenerationResult(
+                    answers_list=local_rows,
+                    provider_used="hybrid_local",
+                    model_used="persona_scales",
+                    is_ai=False,
+                    notes=notes,
+                )
+
+    def _merge_with_hybrid(ai_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if local_rows is None:
+            return ai_rows
+        merged: list[dict[str, Any]] = []
+        for i in range(count):
+            combined = dict(local_rows[i])
+            if i < len(ai_rows):
+                combined.update(ai_rows[i])
+            merged.append(combined)
+        return merged
+
+    # First try generating all AI fields together (or via sliced DevToolbox); for monolithic providers,
+    # fall back to 15-field section chunks when >15 fields hits output truncation.
     try:
         res = _generate_chunk_for_fields(
             schema=schema,
-            fields_subset=active_fields,
-            user_input=user_input,
+            fields_subset=ai_fields,
+            user_input=effective_user_input,
             count=count,
             config=config,
             overrides=overrides,
@@ -1945,6 +2118,10 @@ def generate_answer_batch(
             status_cb=status_cb,
             stop_check=stop_check,
         )
+        res.answers_list = _merge_with_hybrid(res.answers_list)
+        if hybrid_suffix:
+            res.provider_used = f"{res.provider_used}{hybrid_suffix}"
+        res.notes = notes + res.notes
         fallback_seed = start_run_index + random.randint(0, 999)
         _enforce_gmail_and_unique_identities(schema, res.answers_list, overrides=overrides)
         _apply_nemsu_academic_fallbacks(schema, res.answers_list, overrides=overrides, start_run_index=fallback_seed)
@@ -1953,19 +2130,19 @@ def generate_answer_batch(
         notes.append(str(first_err))
         already_sliced_devtoolbox = (
             config.provider == "devtoolbox"
-            or (config.provider == "auto" and not config.api_key.strip() and len(active_fields) > _DEVTOOLBOX_SLICE_SIZE)
+            or (config.provider == "auto" and not config.api_key.strip() and len(ai_fields) > _DEVTOOLBOX_SLICE_SIZE)
         )
-        if len(active_fields) > 15 and not first_err.rate_limited and not already_sliced_devtoolbox:
+        if len(ai_fields) > 15 and not first_err.rate_limited and not already_sliced_devtoolbox:
             # Split large forms into 15-field slices so monolithic models never truncate output
             try:
                 merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
                 last_prov, last_model = config.provider, "auto"
-                for start in range(0, len(active_fields), 15):
-                    sub_fields = active_fields[start : start + 15]
+                for start in range(0, len(ai_fields), 15):
+                    sub_fields = ai_fields[start : start + 15]
                     sub_res = _generate_chunk_for_fields(
                         schema=schema,
                         fields_subset=sub_fields,
-                        user_input=user_input,
+                        user_input=effective_user_input,
                         count=count,
                         config=config,
                         overrides=overrides,
@@ -1976,12 +2153,13 @@ def generate_answer_batch(
                     last_prov, last_model = sub_res.provider_used, sub_res.model_used
                     for i in range(count):
                         merged_runs[i].update(sub_res.answers_list[i])
+                merged_runs = _merge_with_hybrid(merged_runs)
                 fallback_seed = start_run_index + random.randint(0, 999)
                 _enforce_gmail_and_unique_identities(schema, merged_runs, overrides=overrides)
                 _apply_nemsu_academic_fallbacks(schema, merged_runs, overrides=overrides, start_run_index=fallback_seed)
                 return AIGenerationResult(
                     answers_list=merged_runs,
-                    provider_used=last_prov,
+                    provider_used=f"{last_prov}{hybrid_suffix}" if hybrid_suffix else last_prov,
                     model_used=last_model,
                     is_ai=True,
                     notes=notes,
@@ -1991,8 +2169,9 @@ def generate_answer_batch(
 
         if config.allow_heuristic_fallback:
             notes.append("All AI providers failed/rate-limited; used explicit offline heuristic fallback.")
+            fb_rows = _merge_with_hybrid(heuristic_fallback_answers(schema, count, start_run_index + random.randint(0, 999)))
             return AIGenerationResult(
-                answers_list=heuristic_fallback_answers(schema, count, start_run_index + random.randint(0, 999)),
+                answers_list=fb_rows,
                 provider_used="heuristic_fallback",
                 model_used="local_rules",
                 is_ai=False,

@@ -63,6 +63,7 @@ const els = {
   apiPoolGroup: document.getElementById("apiPoolGroup"),
   poolRows: document.getElementById("poolRows"),
   addPoolApiBtn: document.getElementById("addPoolApiBtn"),
+  hybridModeToggle: document.getElementById("hybridModeToggle"),
   allowFallbackToggle: document.getElementById("allowFallbackToggle"),
   testAiBtn: document.getElementById("testAiBtn"),
   aiTestResult: document.getElementById("aiTestResult"),
@@ -270,6 +271,7 @@ function getAiPayload() {
     diversity: els.diversityMode.value,
     batch_size: Number(els.batchSize.value || 4),
     allow_heuristic_fallback: els.allowFallbackToggle.checked,
+    hybrid_mode: Boolean(els.hybridModeToggle && els.hybridModeToggle.checked),
     api_pool: state.apiPool,
   };
 }
@@ -288,6 +290,7 @@ function saveLocalSettings(syncDefault = true) {
     diversity: els.diversityMode.value,
     batch_size: els.batchSize.value,
     allow_fallback: els.allowFallbackToggle.checked,
+    hybrid_mode: Boolean(els.hybridModeToggle && els.hybridModeToggle.checked),
     api_pool: state.apiPool,
     form_urls: els.formUrls.value,
     runs_per_form: els.runsPerForm.value,
@@ -317,6 +320,7 @@ function saveLocalSettings(syncDefault = true) {
           diversity: tabPayload.diversity,
           batch_size: tabPayload.batch_size,
           allow_fallback: tabPayload.allow_fallback,
+          hybrid_mode: tabPayload.hybrid_mode,
           api_pool: tabPayload.api_pool,
         })
       );
@@ -353,6 +357,9 @@ function loadLocalSettings() {
     if (saved.batch_size) els.batchSize.value = saved.batch_size;
     if (saved.allow_fallback !== undefined) {
       els.allowFallbackToggle.checked = Boolean(saved.allow_fallback);
+    }
+    if (saved.hybrid_mode !== undefined && els.hybridModeToggle) {
+      els.hybridModeToggle.checked = Boolean(saved.hybrid_mode);
     }
     if (Array.isArray(saved.api_pool)) {
       state.apiPool = saved.api_pool;
@@ -845,9 +852,29 @@ function setRunningState(running) {
   els.previewBtn.disabled = running;
 }
 
+const LIKERT_OPT_RE =
+  /^(?:\d+(?:\s*[-–:.]\s*.*)?|always|often|sometimes|seldom|rarely|never|strongly\s+agree|agree|neutral|undecided|disagree|strongly\s+disagree|very\s+satisfied|satisfied|dissatisfied|very\s+dissatisfied|excellent|good|fair|poor|very\s+good|high|medium|low|moderate|yes|no|maybe|true|false)$/i;
+
+function isHybridLocalField(f) {
+  const opts = f.options || [];
+  if (!opts.length) return false;
+  if (opts.some((o) => o.next_page_index !== null && o.next_page_index !== undefined)) return false;
+  const selectable = opts.filter((o) => !o.is_other).map((o) => String(o.label || "").trim());
+  if (!selectable.length) return false;
+  if ([5, 7, 18].includes(f.raw_type)) return true;
+  if (f.raw_type === 2 && selectable.length >= 2) {
+    return selectable.every((lbl) => LIKERT_OPT_RE.test(lbl));
+  }
+  return false;
+}
+
 function computeClientBatchSize(schema, aiCfg) {
   const req = Math.max(1, Math.min(8, Number(aiCfg.batch_size || 4)));
-  const nFields = schema.field_count || (schema.fields ? schema.fields.length : 10);
+  const fields = Array.isArray(schema.fields) ? schema.fields : [];
+  const nFields =
+    aiCfg.hybrid_mode && fields.length
+      ? Math.max(1, fields.filter((f) => !isHybridLocalField(f)).length)
+      : schema.field_count || fields.length || 10;
   if (aiCfg.provider === "pool") {
     const active = (aiCfg.api_pool || []).filter((p) => p.enabled !== false);
     if (active.length && active.every((p) => ["groq", "gemini", "openrouter", "custom"].includes(p.provider))) {
@@ -979,8 +1006,8 @@ els.addPoolApiBtn.addEventListener("click", () => {
   saveLocalSettings();
 });
 
-[els.aiModel, els.aiBaseUrl, els.aiApiKey, els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle].forEach(
-  (el) => el.addEventListener("change", () => saveLocalSettings(true))
+[els.aiModel, els.aiBaseUrl, els.aiApiKey, els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle, els.hybridModeToggle].forEach(
+  (el) => el && el.addEventListener("change", () => saveLocalSettings(true))
 );
 
 [els.formUrls, els.runsPerForm, els.delaySeconds, els.jitterSeconds, els.dryRunToggle, els.userInput].forEach(

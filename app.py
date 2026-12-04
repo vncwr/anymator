@@ -111,6 +111,7 @@ def _parse_ai_config(payload: dict[str, Any]) -> AIConfig:
         diversity=str(ai_raw.get("diversity") or "varied").strip().lower(),
         batch_size=max(1, min(8, int(ai_raw.get("batch_size") or 4))),
         allow_heuristic_fallback=bool(ai_raw.get("allow_heuristic_fallback", False)),
+        hybrid_mode=bool(ai_raw.get("hybrid_mode", False)),
         api_pool=pool,
     )
 
