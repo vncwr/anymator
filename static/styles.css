@@ -829,6 +829,14 @@ textarea:focus {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.form-card-head .mono,
+.field-title,
+.opt-chip {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .badges {
@@ -1172,8 +1180,35 @@ textarea:focus {
 }
 
 @media (max-width: 899px) {
+  .topbar {
+    height: auto;
+    min-height: 50px;
+    padding: 8px 12px;
+  }
+
+  .topbar-meta {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
   .workspace {
-    padding-bottom: calc(130px + env(safe-area-inset-bottom, 0px));
+    padding: 12px 12px calc(136px + env(safe-area-inset-bottom, 0px));
+    gap: 12px;
+  }
+
+  .sidebar-section {
+    padding: 12px;
+  }
+
+  .tabbar {
+    padding: 0 12px;
+    gap: 14px;
+  }
+
+  .tab-pane {
+    padding: 14px 12px;
   }
 
   .btn,
@@ -1185,6 +1220,14 @@ textarea:focus {
   input[type="password"],
   select {
     min-height: 44px;
+  }
+
+  input[type="text"],
+  input[type="number"],
+  input[type="password"],
+  select,
+  textarea {
+    font-size: 16px;
   }
 
   .link-btn {
@@ -1201,7 +1244,8 @@ textarea:focus {
     z-index: 40;
     background: var(--panel);
     border-top: 1px solid var(--line);
-    padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+    gap: 6px;
   }
 
   .subgrid,
@@ -1210,11 +1254,45 @@ textarea:focus {
     grid-template-columns: 1fr;
   }
 
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+
+  .metric-actions {
+    grid-column: 1 / -1;
+    margin-left: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .kv-table tr {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  .kv-table th {
+    width: 100%;
+    padding-bottom: 2px;
+  }
+
+  .kv-table td {
+    padding-top: 2px;
+    border-top: none;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
   .quota-rule {
     grid-template-columns: 1fr 1fr;
   }
 
   .quota-rule .quota-val {
+    grid-column: 1 / -1;
+  }
+
+  .quota-rule .quota-del-btn {
     grid-column: 1 / -1;
   }
 }

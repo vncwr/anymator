@@ -141,13 +141,17 @@ function setHealth(ok, label) {
   if (txt) txt.textContent = label;
 }
 
-function switchTab(tabName) {
+function switchTab(tabName, scrollMobile = false) {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabName);
   });
   document.querySelectorAll(".tab-pane").forEach((pane) => {
     pane.classList.toggle("active", pane.id === `tab-${tabName}`);
   });
+  if (scrollMobile && window.innerWidth < 900) {
+    const contentEl = document.querySelector(".content");
+    if (contentEl) contentEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 
 function authHeaders(extra = {}) {
@@ -1351,7 +1355,7 @@ els.inspectBtn.addEventListener("click", async () => {
   }
   els.inspectBtn.disabled = true;
   els.inspectBtn.textContent = "Inspecting...";
-  switchTab("inspector");
+  switchTab("inspector", true);
   try {
     const res = await fetch("/api/inspect", {
       method: "POST",
@@ -1393,7 +1397,7 @@ els.previewBtn.addEventListener("click", async () => {
     : null;
   els.previewBtn.disabled = true;
   els.previewBtn.textContent = "Generating...";
-  switchTab("preview");
+  switchTab("preview", true);
   try {
     const res = await fetch("/api/preview", {
       method: "POST",
@@ -1453,7 +1457,7 @@ els.startBtn.addEventListener("click", async () => {
   els.exportJsonBtn.disabled = true;
   els.exportCsvBtn.disabled = true;
   setRunningState(true);
-  switchTab("runner");
+  switchTab("runner", true);
 
   let completed = 0;
   let succeeded = 0;
