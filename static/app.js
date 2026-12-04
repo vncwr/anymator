@@ -35,6 +35,7 @@ const els = {
   authHeaderPill: document.getElementById("authHeaderPill"),
   themeToggleBtn: document.getElementById("themeToggleBtn"),
   accessKeyInput: document.getElementById("accessKeyInput"),
+  toggleShowKeyBtn: document.getElementById("toggleShowKeyBtn"),
   clearTabKeysBtn: document.getElementById("clearTabKeysBtn"),
   verifyKeyBtn: document.getElementById("verifyKeyBtn"),
   toggleKeyReqBtn: document.getElementById("toggleKeyReqBtn"),
@@ -43,6 +44,11 @@ const els = {
   requestKeyBtn: document.getElementById("requestKeyBtn"),
   generatedKeyBox: document.getElementById("generatedKeyBox"),
   keyStatusBanner: document.getElementById("keyStatusBanner"),
+  keyQuotaBarWrap: document.getElementById("keyQuotaBarWrap"),
+  keyQuotaBarFill: document.getElementById("keyQuotaBarFill"),
+  checkStepKey: document.getElementById("checkStepKey"),
+  checkStepUrl: document.getElementById("checkStepUrl"),
+  checkStepInspect: document.getElementById("checkStepInspect"),
   formUrls: document.getElementById("formUrls"),
   runsPerForm: document.getElementById("runsPerForm"),
   concurrency: document.getElementById("concurrency"),
@@ -108,11 +114,16 @@ function applyTheme(theme) {
 }
 
 function initTheme() {
-  let saved = "dark";
+  let saved = "";
   try {
-    saved = localStorage.getItem("gform_theme") || "dark";
+    saved = localStorage.getItem("gform_theme") || "";
   } catch {
-    saved = "dark";
+    saved = "";
+  }
+  if (!saved) {
+    const prefersLight =
+      window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    saved = prefersLight ? "light" : "dark";
   }
   applyTheme(saved);
 }
@@ -164,14 +175,15 @@ async function readJsonSafe(res) {
 }
 
 function showHero() {
+  if (!els.heroSection) return;
   els.workspaceMain.classList.add("hidden");
   els.heroSection.classList.remove("hidden");
   window.scrollTo({ top: 0 });
 }
 
 function enterWorkspace(openKeyRequest = false) {
-  els.heroSection.classList.add("hidden");
-  els.workspaceMain.classList.remove("hidden");
+  if (els.heroSection) els.heroSection.classList.add("hidden");
+  if (els.workspaceMain) els.workspaceMain.classList.remove("hidden");
   if (openKeyRequest) {
     els.requestKeyDrawer.classList.remove("hidden");
     els.requestKeyLabel.focus();
@@ -179,20 +191,41 @@ function enterWorkspace(openKeyRequest = false) {
   window.scrollTo({ top: 0 });
 }
 
-els.openWorkspaceBtn.addEventListener("click", () => enterWorkspace(false));
-els.heroRequestKeyBtn.addEventListener("click", () => enterWorkspace(true));
-els.brandHomeBtn.addEventListener("click", () => {
-  if (!state.running) showHero();
-});
+if (els.openWorkspaceBtn) els.openWorkspaceBtn.addEventListener("click", () => enterWorkspace(false));
+if (els.heroRequestKeyBtn) els.heroRequestKeyBtn.addEventListener("click", () => enterWorkspace(true));
+if (els.brandHomeBtn) {
+  els.brandHomeBtn.addEventListener("click", () => {
+    if (!state.running) showHero();
+  });
+}
+
+function updateChecklist() {
+  const keyOk = Boolean(state.keyRecord && state.keyRecord.status === "active");
+  const hasUrl = parseUrls().length > 0;
+  const hasInspected = Array.isArray(state.inspectedForms) && state.inspectedForms.some((f) => f && f.ok);
+  if (els.checkStepKey) els.checkStepKey.classList.toggle("is-done", keyOk);
+  if (els.checkStepUrl) els.checkStepUrl.classList.toggle("is-done", hasUrl);
+  if (els.checkStepInspect) els.checkStepInspect.classList.toggle("is-done", hasInspected);
+}
 
 function updateKeyUI(rec, errorMsg = "") {
   state.keyRecord = rec || null;
+  if (els.keyQuotaBarWrap && els.keyQuotaBarFill) {
+    if (rec && rec.status === "active" && rec.max_runs > 0) {
+      const pct = Math.min(100, Math.round((Number(rec.runs_used || 0) / rec.max_runs) * 100));
+      els.keyQuotaBarFill.style.width = `${pct}%`;
+      els.keyQuotaBarWrap.classList.remove("hidden");
+    } else {
+      els.keyQuotaBarWrap.classList.add("hidden");
+    }
+  }
   if (!state.accessKey) {
     els.authHeaderPill.className = "pill";
     els.authHeaderPill.textContent = "Locked";
     els.keyStatusBanner.className = "micro-note";
     els.keyStatusBanner.textContent = errorMsg || "Enter an authorized key or request one for admin approval.";
     if (els.heroKeyNote) els.heroKeyNote.textContent = "Access key required to inspect & run";
+    updateChecklist();
     return;
   }
   if (!rec) {
@@ -201,6 +234,7 @@ function updateKeyUI(rec, errorMsg = "") {
     els.keyStatusBanner.className = "inline-note is-err";
     els.keyStatusBanner.textContent = errorMsg || "Invalid access key.";
     if (els.heroKeyNote) els.heroKeyNote.textContent = errorMsg || "Saved key is invalid";
+    updateChecklist();
     updateDocumentTitle();
     return;
   }
@@ -225,6 +259,7 @@ function updateKeyUI(rec, errorMsg = "") {
     els.keyStatusBanner.textContent = `Key ${rec.key_prefix} was revoked by admin.`;
     if (els.heroKeyNote) els.heroKeyNote.textContent = `Key ${rec.key_prefix} revoked`;
   }
+  updateChecklist();
   updateDocumentTitle();
 }
 
@@ -380,6 +415,7 @@ function loadLocalSettings() {
       if (saved.jitter_seconds !== undefined) els.jitterSeconds.value = saved.jitter_seconds;
       if (saved.dry_run !== undefined) els.dryRunToggle.checked = Boolean(saved.dry_run);
       if (saved.user_input !== undefined) els.userInput.value = saved.user_input;
+      updateChecklist();
       if (saved.overrides_by_url && typeof saved.overrides_by_url === "object") {
         state.overridesByUrl = saved.overrides_by_url;
       }
@@ -763,6 +799,7 @@ function renderOverrideInput(url, field) {
 }
 
 function renderInspector(forms) {
+  updateChecklist();
   els.inspectorContent.innerHTML = "";
   if (!forms.length) {
     els.inspectorEmpty.classList.remove("hidden");
@@ -1151,6 +1188,14 @@ els.toggleKeyReqBtn.addEventListener("click", () => {
   els.requestKeyDrawer.classList.toggle("hidden");
 });
 
+if (els.toggleShowKeyBtn) {
+  els.toggleShowKeyBtn.addEventListener("click", () => {
+    const showing = els.accessKeyInput.type === "text";
+    els.accessKeyInput.type = showing ? "password" : "text";
+    els.toggleShowKeyBtn.textContent = showing ? "Show key" : "Hide key";
+  });
+}
+
 if (els.clearTabKeysBtn) {
   els.clearTabKeysBtn.addEventListener("click", () => {
     if (state.running) {
@@ -1245,11 +1290,21 @@ els.addPoolApiBtn.addEventListener("click", () => {
 [els.formUrls, els.runsPerForm, els.delaySeconds, els.jitterSeconds, els.dryRunToggle, els.userInput].forEach(
   (el) => el.addEventListener("change", () => saveLocalSettings(false))
 );
+els.formUrls.addEventListener("input", () => updateChecklist());
 
 document.querySelectorAll(".text-chip[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
+    document.querySelectorAll(".text-chip[data-preset]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
     els.userInput.value = PRESETS[btn.dataset.preset] || "";
     saveLocalSettings(false);
+  });
+});
+
+els.userInput.addEventListener("input", () => {
+  const val = els.userInput.value;
+  document.querySelectorAll(".text-chip[data-preset]").forEach((b) => {
+    b.classList.toggle("active", PRESETS[b.dataset.preset] === val);
   });
 });
 
