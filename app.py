@@ -338,6 +338,18 @@ def api_preview() -> tuple[Response, int] | Response:
     user_input = str(body.get("user_input") or "")
     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
     count = max(1, min(5, int(body.get("count") or 1)))
+    raw_ovr_list = body.get("overrides_list")
+    overrides_list = (
+        [
+            {**overrides, **(item if isinstance(item, dict) else {})}
+            for item in raw_ovr_list[:count]
+        ]
+        if isinstance(raw_ovr_list, list) and raw_ovr_list
+        else None
+    )
+    if overrides_list is not None:
+        while len(overrides_list) < count:
+            overrides_list.append(dict(overrides))
     cfg = _parse_ai_config(body)
 
     if not url:
@@ -369,13 +381,15 @@ def api_preview() -> tuple[Response, int] | Response:
             count=count,
             config=cfg,
             overrides=overrides,
+            overrides_list=overrides_list,
         )
     except AIProviderError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 502
 
     previews = []
-    for raw_ans in ai_res.answers_list:
-        tuples, readable, visited = build_submission_payload(schema, raw_ans, overrides=overrides)
+    for idx, raw_ans in enumerate(ai_res.answers_list):
+        run_ovr = overrides_list[idx] if (overrides_list and idx < len(overrides_list)) else overrides
+        tuples, readable, visited = build_submission_payload(schema, raw_ans, overrides=run_ovr)
         previews.append(
             {
                 "page_history": visited,
@@ -426,6 +440,7 @@ def api_run_chunk() -> tuple[Response, int] | Response:
     dry_run = bool(body.get("dry_run", False))
     user_input = str(body.get("user_input") or "")
     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
+    raw_ovr_list = body.get("overrides_list")
     cfg = _parse_ai_config(body)
 
     if not raw_url and not schema_dict:
@@ -478,6 +493,17 @@ def api_run_chunk() -> tuple[Response, int] | Response:
         return jsonify({"ok": True, "halted": True, "records": records, "key": key_rec.to_dict()})
 
     try:
+        overrides_list = (
+            [
+                {**overrides, **(item if isinstance(item, dict) else {})}
+                for item in raw_ovr_list[:count]
+            ]
+            if isinstance(raw_ovr_list, list) and raw_ovr_list
+            else None
+        )
+        if overrides_list is not None:
+            while len(overrides_list) < count:
+                overrides_list.append(dict(overrides))
         ai_res = generate_answer_batch(
             schema=schema,
             user_input=user_input,
@@ -485,6 +511,7 @@ def api_run_chunk() -> tuple[Response, int] | Response:
             config=cfg,
             overrides=overrides,
             start_run_index=start_run_index,
+            overrides_list=overrides_list,
         )
     except AIProviderError as exc:
         records = [
@@ -534,7 +561,8 @@ def api_run_chunk() -> tuple[Response, int] | Response:
 
     for idx, raw_answers in enumerate(ai_res.answers_list):
         run_num = start_run_index + idx
-        tuples, readable, visited = build_submission_payload(schema, raw_answers, overrides=overrides)
+        run_overrides = overrides_list[idx] if (overrides_list and idx < len(overrides_list)) else overrides
+        tuples, readable, visited = build_submission_payload(schema, raw_answers, overrides=run_overrides)
         if dry_run:
             succeeded += 1
             records.append(
@@ -568,7 +596,7 @@ def api_run_chunk() -> tuple[Response, int] | Response:
                         user_input=user_input,
                         config=cfg,
                     )
-                    tuples, readable, visited = build_submission_payload(schema, repaired, overrides=overrides)
+                    tuples, readable, visited = build_submission_payload(schema, repaired, overrides=run_overrides)
                     sub_res = submit_form_payload(schema, tuples, fresh_session=True)
                 except Exception as repair_exc:
                     sub_res.errors.append(f"AI repair skipped: {repair_exc}")

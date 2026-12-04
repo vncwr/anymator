@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import threading
 import time
+import unicodedata
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -17,6 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from gform.roster_names import ROSTER_IDENTITIES
 from gform.schema import FormField, FormSchema, RawItemType
 from gform.validator import (
     NEMSU_CANTILAN_DEPARTMENTS,
@@ -485,14 +488,17 @@ _LAST_NAMES: tuple[str, ...] = (
 
 _CLICHE_IDENTITY_TOKENS: frozenset[str] = frozenset(
     {
-        "maria", "mika", "juan", "alex", "sam", "john", "jane", "pedro", "jose",
-        "santos", "reyes", "cruz", "dela", "delacruz", "garcia", "doe", "smith",
-        "user", "student", "respondent", "sample", "test", "admin", "demo", "example",
+        "mika", "juan", "alex", "sam", "pedro", "santos", "reyes", "cruz",
+        "dela", "delacruz", "garcia", "doe", "smith", "user", "student",
+        "respondent", "sample", "test", "admin", "demo", "example",
     }
 )
+_CLICHE_FULL_NAMES: frozenset[str] = frozenset({"maria santos", "john doe", "jane doe"})
 
+_ROSTER_LEN = max(1, len(ROSTER_IDENTITIES))
+_ROSTER_STRIDE = next((s for s in (17, 19, 23, 29, 31, 37) if math.gcd(s, _ROSTER_LEN) == 1), 1)
 _IDENTITY_LOCK = threading.Lock()
-_IDENTITY_SALT = random.SystemRandom().randint(0, len(_FIRST_NAMES) * len(_LAST_NAMES) - 1)
+_IDENTITY_SALT = random.SystemRandom().randint(0, _ROSTER_LEN - 1)
 _IDENTITY_SEQ = 0
 _RECENT_FIRSTS: deque[str] = deque(maxlen=45)
 _RECENT_LASTS: deque[str] = deque(maxlen=45)
@@ -547,9 +553,14 @@ def _is_name_field(f: FormField) -> bool:
     return bool(re.search(r"\b(?:full\s*name|your\s*name|respondent\s*name|student\s*name|name)\b", tl))
 
 
+def _ascii_slug(raw: str) -> str:
+    norm = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z]", "", norm.lower())
+
+
 def _format_gmail_handle(first: str, last: str, seq: int, suffix_num: int | None = None) -> str:
-    fn = re.sub(r"[^a-z]", "", first.lower()) or "member"
-    ln = re.sub(r"[^a-z]", "", last.lower()) or "user"
+    fn = _ascii_slug(first) or "member"
+    ln = _ascii_slug(last) or "user"
     tag = str(suffix_num if suffix_num is not None else (11 + ((seq * 13 + 5) % 88)))
     mode = seq % 5
     if mode == 0 and suffix_num is None:
@@ -566,17 +577,15 @@ def _format_gmail_handle(first: str, last: str, seq: int, suffix_num: int | None
 
 
 def _preview_identity_hint(run_index: int, salt: int = 0) -> tuple[str, str, str]:
-    """Return a salted distinct (first, last, gmail) suggestion without mutating live tracking state."""
+    """Return a salted distinct (first, last, gmail) suggestion from the roster without mutating state."""
     idx = max(0, run_index - 1) + abs(salt)
-    first = _FIRST_NAMES[(idx * 17 + 7) % len(_FIRST_NAMES)]
-    last = _LAST_NAMES[(idx * 23 + 11) % len(_LAST_NAMES)]
+    first, last = ROSTER_IDENTITIES[(idx * _ROSTER_STRIDE) % _ROSTER_LEN]
     return first, last, _format_gmail_handle(first, last, idx + 1)
 
 
 def _allocate_unique_identity() -> tuple[str, str, str]:
-    """Allocate a fresh non-similar (first, last, gmail) avoiding recent first/last/full/email reuse."""
+    """Allocate a fresh non-similar (first, last, gmail) from the roster avoiding recent reuse."""
     global _IDENTITY_SEQ
-    total_pairs = len(_FIRST_NAMES) * len(_LAST_NAMES)
     with _IDENTITY_LOCK:
         recent_f = set(_RECENT_FIRSTS)
         recent_l = set(_RECENT_LASTS)
@@ -584,22 +593,21 @@ def _allocate_unique_identity() -> tuple[str, str, str]:
         recent_em = set(_RECENT_EMAILS)
 
         chosen_pair: tuple[str, str, int] | None = None
-        for step in range(total_pairs):
+        for step in range(_ROSTER_LEN):
             idx = _IDENTITY_SEQ + step
-            first = _FIRST_NAMES[(idx * 17 + _IDENTITY_SALT) % len(_FIRST_NAMES)]
-            last = _LAST_NAMES[(idx * 23 + _IDENTITY_SALT) % len(_LAST_NAMES)]
-            fn_low, ln_low = first.lower(), last.lower()
-            full_low = f"{fn_low} {ln_low}"
-            if fn_low not in recent_f and ln_low not in recent_l and full_low not in recent_full:
+            first, last = ROSTER_IDENTITIES[(idx * _ROSTER_STRIDE + _IDENTITY_SALT) % _ROSTER_LEN]
+            fn_tok = (_name_tokens(first) or [first.lower()])[0]
+            ln_low = last.lower()
+            full_low = f"{first.lower()} {ln_low}"
+            if fn_tok not in recent_f and ln_low not in recent_l and full_low not in recent_full:
                 chosen_pair = (first, last, idx)
                 _IDENTITY_SEQ = idx + 1
                 break
 
         if chosen_pair is None:
-            for step in range(total_pairs):
+            for step in range(_ROSTER_LEN):
                 idx = _IDENTITY_SEQ + step
-                first = _FIRST_NAMES[(idx * 17 + _IDENTITY_SALT) % len(_FIRST_NAMES)]
-                last = _LAST_NAMES[(idx * 23 + _IDENTITY_SALT) % len(_LAST_NAMES)]
+                first, last = ROSTER_IDENTITIES[(idx * _ROSTER_STRIDE + _IDENTITY_SALT) % _ROSTER_LEN]
                 full_low = f"{first.lower()} {last.lower()}"
                 if full_low not in recent_full:
                     chosen_pair = (first, last, idx)
@@ -609,11 +617,8 @@ def _allocate_unique_identity() -> tuple[str, str, str]:
         if chosen_pair is None:
             idx = _IDENTITY_SEQ
             _IDENTITY_SEQ += 1
-            chosen_pair = (
-                _FIRST_NAMES[(idx * 17 + _IDENTITY_SALT) % len(_FIRST_NAMES)],
-                _LAST_NAMES[(idx * 23 + _IDENTITY_SALT) % len(_LAST_NAMES)],
-                idx,
-            )
+            first, last = ROSTER_IDENTITIES[(idx * _ROSTER_STRIDE + _IDENTITY_SALT) % _ROSTER_LEN]
+            chosen_pair = (first, last, idx)
 
         first, last, seq = chosen_pair
         email = _format_gmail_handle(first, last, seq)
@@ -622,7 +627,8 @@ def _allocate_unique_identity() -> tuple[str, str, str]:
             email = _format_gmail_handle(first, last, seq, suffix_num=bump)
             bump += 1
 
-        _RECENT_FIRSTS.append(first.lower())
+        fn_tok = (_name_tokens(first) or [first.lower()])[0]
+        _RECENT_FIRSTS.append(fn_tok)
         _RECENT_LASTS.append(last.lower())
         _RECENT_FULL_NAMES.append(f"{first.lower()} {last.lower()}")
         _RECENT_EMAILS.append(email.lower())
@@ -630,11 +636,12 @@ def _allocate_unique_identity() -> tuple[str, str, str]:
 
 
 def _name_tokens(raw: str) -> list[str]:
-    return re.findall(r"[a-z]{2,}", raw.lower())
+    norm = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    return re.findall(r"[a-z]{2,}", norm.lower())
 
 
 def _is_similar_or_cliche_identity(tokens: list[str], full_norm: str, email_low: str = "") -> bool:
-    if not tokens or any(t in _CLICHE_IDENTITY_TOKENS for t in tokens):
+    if not tokens or full_norm in _CLICHE_FULL_NAMES or any(t in _CLICHE_IDENTITY_TOKENS for t in tokens):
         return True
     with _IDENTITY_LOCK:
         if full_norm and full_norm in _RECENT_FULL_NAMES:
@@ -709,24 +716,116 @@ def _pick_coherent_nemsu_academic_pair(seed: int) -> tuple[str, str]:
     return prog, dept
 
 
+def _is_pinned_value(val: Any) -> bool:
+    return val not in (None, "") and not (isinstance(val, list) and len(val) == 0)
+
+
+def _effective_overrides_per_run(
+    overrides: dict[str, Any] | None,
+    overrides_list: list[dict[str, Any]] | None,
+    count: int,
+) -> list[dict[str, Any]]:
+    base = dict(overrides or {})
+    if not overrides_list:
+        return [dict(base) for _ in range(max(0, count))]
+    out: list[dict[str, Any]] = []
+    for i in range(max(0, count)):
+        merged = dict(base)
+        if i < len(overrides_list) and isinstance(overrides_list[i], dict):
+            for k, v in overrides_list[i].items():
+                if _is_pinned_value(v):
+                    merged[k] = v
+        out.append(merged)
+    return out
+
+
+def _always_pinned_keys(
+    schema: FormSchema,
+    overrides: dict[str, Any] | None,
+    overrides_list: list[dict[str, Any]] | None,
+    count: int,
+) -> set[str]:
+    if not overrides_list:
+        return {k for k, v in (overrides or {}).items() if _is_pinned_value(v)}
+    per_run = _effective_overrides_per_run(overrides, overrides_list, count)
+    if not per_run:
+        return set()
+    always: set[str] = set()
+    for f in schema.fields:
+        if all(_is_pinned_value(r.get(f.key) if f.key in r else r.get(f.entry_id)) for r in per_run):
+            always.add(f.key)
+            always.add(f.entry_id)
+    return always
+
+
+def _format_pinned_overrides_context(
+    schema: FormSchema,
+    overrides: dict[str, Any] | None,
+    overrides_list: list[dict[str, Any]] | None,
+    start_run_index: int,
+    count: int,
+) -> str:
+    title_by_key: dict[str, str] = {}
+    for f in schema.fields:
+        label = (f.display_title or f.key).strip()[:60]
+        title_by_key[f.key] = label
+        title_by_key[f.entry_id] = label
+
+    if overrides_list:
+        per_run = _effective_overrides_per_run(overrides, overrides_list, count)
+        run_parts: list[str] = []
+        for idx, row_ovr in enumerate(per_run):
+            items = [
+                f"{title_by_key.get(k, k)}={json.dumps(v, ensure_ascii=False)}"
+                for k, v in row_ovr.items()
+                if _is_pinned_value(v)
+            ]
+            if items:
+                run_parts.append(f"#{start_run_index + idx}: " + ", ".join(items))
+        if run_parts:
+            return (
+                "Pinned Per-Run Context (align open-ended/related answers with each respondent's pinned values): "
+                + "; ".join(run_parts)
+            )
+        return ""
+
+    base_items = [
+        f"{title_by_key.get(k, k)} ({k})={json.dumps(v, ensure_ascii=False)}"
+        for k, v in (overrides or {}).items()
+        if _is_pinned_value(v)
+    ]
+    if base_items:
+        return (
+            "Pinned Overrides (align open-ended/related answers with these fixed values): "
+            + ", ".join(base_items)
+        )
+    return ""
+
+
 def _apply_nemsu_academic_fallbacks(
     schema: FormSchema,
     rows: list[dict[str, Any]],
     overrides: dict[str, Any] | None = None,
     start_run_index: int = 1,
+    overrides_list: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Fill missing/placeholder free-text department or program/course fields (no options list) with NEMSU-Cantilan defaults."""
-    pinned = {k for k, v in (overrides or {}).items() if v not in (None, "")}
-    prog_fields = [f for f in schema.fields if is_program_field(f) and f.key not in pinned and f.entry_id not in pinned]
-    dept_fields = [f for f in schema.fields if is_department_field(f) and f.key not in pinned and f.entry_id not in pinned]
+    prog_fields = [f for f in schema.fields if is_program_field(f)]
+    dept_fields = [f for f in schema.fields if is_department_field(f)]
     if not prog_fields and not dept_fields:
         return rows
 
+    per_run = _effective_overrides_per_run(overrides, overrides_list, len(rows))
     for offset, row in enumerate(rows):
+        row_ovr = per_run[offset] if offset < len(per_run) else {}
+        row_pinned = {k for k, v in row_ovr.items() if _is_pinned_value(v)}
         prog_default, dept_default = _pick_coherent_nemsu_academic_pair(start_run_index - 1 + offset)
         chosen_prog: str | None = None
 
         for pf in prog_fields:
+            if pf.key in row_pinned or pf.entry_id in row_pinned:
+                chosen_prog = str(row_ovr.get(pf.key) or row_ovr.get(pf.entry_id) or "").strip() or chosen_prog
+                continue
             raw_val = str(row.get(pf.key) or "").strip()
             if raw_val.lower() in _ACADEMIC_PLACEHOLDERS:
                 row[pf.key] = prog_default
@@ -736,6 +835,8 @@ def _apply_nemsu_academic_fallbacks(
 
         paired_dept = _NEMSU_PROGRAM_TO_DEPARTMENT.get(chosen_prog or "", dept_default)
         for df in dept_fields:
+            if df.key in row_pinned or df.entry_id in row_pinned:
+                continue
             raw_val = str(row.get(df.key) or "").strip()
             if raw_val.lower() in _ACADEMIC_PLACEHOLDERS:
                 row[df.key] = paired_dept
@@ -749,18 +850,23 @@ def _enforce_gmail_and_unique_identities(
     schema: FormSchema,
     rows: list[dict[str, Any]],
     overrides: dict[str, Any] | None = None,
+    overrides_list: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Ensure every generated/unpinned email uses @gmail.com and every name/email stays distinct and non-similar."""
-    pinned = {k for k, v in (overrides or {}).items() if v not in (None, "")}
-    name_fields = [f for f in schema.fields if _is_name_field(f) and f.key not in pinned and f.entry_id not in pinned]
-    email_fields = [f for f in schema.fields if _is_email_field(f) and f.key not in pinned and f.entry_id not in pinned]
+    name_fields = [f for f in schema.fields if _is_name_field(f)]
+    email_fields = [f for f in schema.fields if _is_email_field(f)]
     if not name_fields and not email_fields:
         return rows
 
-    for row in rows:
+    per_run = _effective_overrides_per_run(overrides, overrides_list, len(rows))
+    for offset, row in enumerate(rows):
+        row_ovr = per_run[offset] if offset < len(per_run) else {}
+        row_pinned = {k for k, v in row_ovr.items() if _is_pinned_value(v)}
         allocated: tuple[str, str, str] | None = None
 
         for nf in name_fields:
+            if nf.key in row_pinned or nf.entry_id in row_pinned:
+                continue
             raw_name = str(row.get(nf.key) or "").strip()
             if not raw_name and not nf.required:
                 continue
@@ -773,6 +879,8 @@ def _enforce_gmail_and_unique_identities(
                 _record_identity_tokens(tokens, full_norm)
 
         for ef in email_fields:
+            if ef.key in row_pinned or ef.entry_id in row_pinned:
+                continue
             if allocated is not None:
                 row[ef.key] = allocated[2]
                 continue
@@ -811,13 +919,15 @@ def build_generation_prompts(
     start_run_index: int = 1,
     fields_subset: list[FormField] | None = None,
     dedupe_options: bool = True,
+    overrides_list: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str, dict[str, str]]:
     """Build compact system/user prompts and return (system_msg, user_msg, alias_to_key)."""
     overrides = overrides or {}
+    always_pinned = _always_pinned_keys(schema, overrides, overrides_list, count)
     target_fields = [
         f
         for f in (fields_subset if fields_subset is not None else schema.fields)
-        if not (f.key in overrides and overrides[f.key] not in (None, ""))
+        if f.key not in always_pinned and f.entry_id not in always_pinned
     ]
 
     option_sets, compact_fields, alias_to_key = _compact_fields_payload(
@@ -909,9 +1019,7 @@ def build_generation_prompts(
         f"User Input: {user_input.strip() or 'Generate realistic balanced responses.'}",
         identity_hints,
         academic_hint,
-        f"Pinned Overrides: {json.dumps({k: v for k, v in overrides.items() if v not in (None, '')}, ensure_ascii=False)}"
-        if any(v not in (None, "") for v in overrides.values())
-        else "",
+        _format_pinned_overrides_context(schema, overrides, overrides_list, start_run_index, count),
         f"Shared Option Sets: {json.dumps(option_sets, ensure_ascii=False)}" if option_sets else "",
         f"Fields: {json.dumps(compact_fields, ensure_ascii=False)}",
         (
@@ -1654,6 +1762,7 @@ def _generate_devtoolbox_sliced(
     stop_check: Callable[[], bool] | None,
     allow_rate_limit_wait: bool = True,
     max_budget_seconds: float | None = None,
+    overrides_list: list[dict[str, Any]] | None = None,
 ) -> AIGenerationResult:
     """Generate answers across compact slices for small 3B DevToolbox models with per-slice retry."""
     if max_budget_seconds is None and os.environ.get("VERCEL"):
@@ -1676,6 +1785,7 @@ def _generate_devtoolbox_sliced(
             start_run_index=start_run_index,
             fields_subset=slice_fields,
             dedupe_options=False,
+            overrides_list=overrides_list,
         )
         max_attempts = 3 if allow_rate_limit_wait else 2
         last_exc: Exception | None = None
@@ -1754,6 +1864,7 @@ def _generate_with_pool(
     start_run_index: int,
     status_cb: Callable[[str], None] | None,
     stop_check: Callable[[], bool] | None,
+    overrides_list: list[dict[str, Any]] | None = None,
 ) -> AIGenerationResult:
     """Round-robin across enabled APIProfile entries with independent per-endpoint cooldowns."""
     active = [p for p in config.api_pool if p.enabled]
@@ -1813,6 +1924,7 @@ def _generate_with_pool(
                     status_cb=status_cb,
                     stop_check=stop_check,
                     allow_rate_limit_wait=False,
+                    overrides_list=overrides_list,
                 )
                 res.notes.extend(notes)
                 return res
@@ -1826,6 +1938,7 @@ def _generate_with_pool(
                 start_run_index=start_run_index,
                 fields_subset=fields_subset,
                 dedupe_options=True,
+                overrides_list=overrides_list,
             )
             raw, used_prov, used_model = _invoke_single_provider(
                 chosen.provider,
@@ -1873,6 +1986,7 @@ def _generate_chunk_for_fields(
     start_run_index: int,
     status_cb: Callable[[str], None] | None,
     stop_check: Callable[[], bool] | None,
+    overrides_list: list[dict[str, Any]] | None = None,
 ) -> AIGenerationResult:
     notes: list[str] = []
 
@@ -1887,6 +2001,7 @@ def _generate_chunk_for_fields(
             start_run_index=start_run_index,
             status_cb=status_cb,
             stop_check=stop_check,
+            overrides_list=overrides_list,
         )
 
     if config.provider != "auto":
@@ -1903,6 +2018,7 @@ def _generate_chunk_for_fields(
                 status_cb=status_cb,
                 stop_check=stop_check,
                 allow_rate_limit_wait=True,
+                overrides_list=overrides_list,
             )
             res.notes.extend(notes)
             return res
@@ -1916,6 +2032,7 @@ def _generate_chunk_for_fields(
             start_run_index=start_run_index,
             fields_subset=fields_subset,
             dedupe_options=True,
+            overrides_list=overrides_list,
         )
         max_attempts = 4
         for attempt in range(1, max_attempts + 1):
@@ -1996,6 +2113,7 @@ def _generate_chunk_for_fields(
                     status_cb=status_cb,
                     stop_check=stop_check,
                     allow_rate_limit_wait=True,
+                    overrides_list=overrides_list,
                 )
                 res.notes.extend(notes)
                 return res
@@ -2009,6 +2127,7 @@ def _generate_chunk_for_fields(
                 start_run_index=start_run_index,
                 fields_subset=fields_subset,
                 dedupe_options=True,
+                overrides_list=overrides_list,
             )
             raw, used_prov, used_model = _invoke_single_provider(
                 prov_id,
@@ -2044,11 +2163,13 @@ def generate_answer_batch(
     start_run_index: int = 1,
     status_cb: Callable[[str], None] | None = None,
     stop_check: Callable[[], bool] | None = None,
+    overrides_list: list[dict[str, Any]] | None = None,
 ) -> AIGenerationResult:
     """Generate `count` context-coherent answer dicts using the configured free AI provider."""
     overrides = overrides or {}
+    always_pinned = _always_pinned_keys(schema, overrides, overrides_list, count)
     active_fields = [
-        f for f in schema.fields if not (f.key in overrides and overrides[f.key] not in (None, ""))
+        f for f in schema.fields if f.key not in always_pinned and f.entry_id not in always_pinned
     ]
     if not active_fields:
         return AIGenerationResult(
@@ -2083,8 +2204,16 @@ def generate_answer_batch(
                 effective_user_input = f"{base_instr}\n[Hybrid scale/grid alignment: {mood_summary}]"
             if not ai_fields:
                 fallback_seed = start_run_index + random.randint(0, 999)
-                _enforce_gmail_and_unique_identities(schema, local_rows, overrides=overrides)
-                _apply_nemsu_academic_fallbacks(schema, local_rows, overrides=overrides, start_run_index=fallback_seed)
+                _enforce_gmail_and_unique_identities(
+                    schema, local_rows, overrides=overrides, overrides_list=overrides_list
+                )
+                _apply_nemsu_academic_fallbacks(
+                    schema,
+                    local_rows,
+                    overrides=overrides,
+                    start_run_index=fallback_seed,
+                    overrides_list=overrides_list,
+                )
                 return AIGenerationResult(
                     answers_list=local_rows,
                     provider_used="hybrid_local",
@@ -2117,14 +2246,23 @@ def generate_answer_batch(
             start_run_index=start_run_index,
             status_cb=status_cb,
             stop_check=stop_check,
+            overrides_list=overrides_list,
         )
         res.answers_list = _merge_with_hybrid(res.answers_list)
         if hybrid_suffix:
             res.provider_used = f"{res.provider_used}{hybrid_suffix}"
         res.notes = notes + res.notes
         fallback_seed = start_run_index + random.randint(0, 999)
-        _enforce_gmail_and_unique_identities(schema, res.answers_list, overrides=overrides)
-        _apply_nemsu_academic_fallbacks(schema, res.answers_list, overrides=overrides, start_run_index=fallback_seed)
+        _enforce_gmail_and_unique_identities(
+            schema, res.answers_list, overrides=overrides, overrides_list=overrides_list
+        )
+        _apply_nemsu_academic_fallbacks(
+            schema,
+            res.answers_list,
+            overrides=overrides,
+            start_run_index=fallback_seed,
+            overrides_list=overrides_list,
+        )
         return res
     except AIProviderError as first_err:
         notes.append(str(first_err))
@@ -2149,14 +2287,23 @@ def generate_answer_batch(
                         start_run_index=start_run_index,
                         status_cb=status_cb,
                         stop_check=stop_check,
+                        overrides_list=overrides_list,
                     )
                     last_prov, last_model = sub_res.provider_used, sub_res.model_used
                     for i in range(count):
                         merged_runs[i].update(sub_res.answers_list[i])
                 merged_runs = _merge_with_hybrid(merged_runs)
                 fallback_seed = start_run_index + random.randint(0, 999)
-                _enforce_gmail_and_unique_identities(schema, merged_runs, overrides=overrides)
-                _apply_nemsu_academic_fallbacks(schema, merged_runs, overrides=overrides, start_run_index=fallback_seed)
+                _enforce_gmail_and_unique_identities(
+                    schema, merged_runs, overrides=overrides, overrides_list=overrides_list
+                )
+                _apply_nemsu_academic_fallbacks(
+                    schema,
+                    merged_runs,
+                    overrides=overrides,
+                    start_run_index=fallback_seed,
+                    overrides_list=overrides_list,
+                )
                 return AIGenerationResult(
                     answers_list=merged_runs,
                     provider_used=f"{last_prov}{hybrid_suffix}" if hybrid_suffix else last_prov,

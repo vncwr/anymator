@@ -1513,6 +1513,202 @@ class TestAuthAdminAndVercel(unittest.TestCase):
         self.assertFalse(so_res.is_ai)
         self.assertEqual(len(so_res.answers_list), 2)
 
+    def test_roster_identities_used_for_names_and_gmail(self) -> None:
+        from gform.ai_engine import _format_gmail_handle, _reset_identity_history, heuristic_fallback_answers
+        from gform.roster_names import ROSTER_IDENTITIES
+
+        self.assertGreater(len(ROSTER_IDENTITIES), 400)
+        roster_full_names = {f"{fn} {ln}" for fn, ln in ROSTER_IDENTITIES}
+
+        # Unicode / hyphen / apostrophe handling in email slugs
+        self.assertTrue(_format_gmail_handle("Zyd Kyle", "Nuñez", 1).endswith("@gmail.com"))
+        self.assertTrue(_format_gmail_handle("Court Jenkin's", "Juagpao", 2).isascii())
+
+        _reset_identity_history()
+        self.addCleanup(_reset_identity_history)
+
+        data = [
+            None,
+            [
+                None,
+                [
+                    [1, "Full Name", None, 0, [[101, None, 1]]],
+                    [2, "Email Address", None, 0, [[102, None, 1]]],
+                ],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "Roster Test",
+                None,
+                [None, None, None, 2, None, None, 3],
+            ],
+        ]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/roster/viewform",
+            "https://docs.google.com/forms/d/e/roster/viewform",
+            _wrap_fb_html(data),
+        )
+        fb = heuristic_fallback_answers(schema, 25, start_index=1)
+        for row in fb:
+            self.assertIn(row["entry.101"], roster_full_names)
+            self.assertTrue(row["emailAddress"].endswith("@gmail.com"))
+            self.assertTrue(row["emailAddress"].isascii())
+
+
+    def test_per_run_overrides_list_prompts_and_partial_pins(self):
+        from gform.ai_engine import build_generation_prompts
+        from gform.schema import EmailMode, FormField, FormOption, FormPage, FormSchema
+
+        f1 = FormField(
+            entry_id="1001",
+            key="entry.1001",
+            title="Role",
+            type_name="Multiple Choice",
+            raw_type=2,
+            required=True,
+            options=[FormOption("Student"), FormOption("Instructor")],
+        )
+        f2 = FormField(
+            entry_id="1002",
+            key="entry.1002",
+            title="Primary Connection",
+            type_name="Multiple Choice",
+            raw_type=2,
+            required=True,
+            options=[FormOption("Wi-Fi"), FormOption("Mobile Data")],
+        )
+        f3 = FormField(
+            entry_id="1003",
+            key="entry.1003",
+            title="Feedback",
+            type_name="Paragraph",
+            raw_type=1,
+            required=True,
+        )
+        schema = FormSchema(
+            source_url="https://docs.google.com/forms/d/e/test/viewform",
+            resolved_url="https://docs.google.com/forms/d/e/test/viewform",
+            view_url="https://docs.google.com/forms/d/e/test/viewform",
+            post_url="https://docs.google.com/forms/d/e/test/formResponse",
+            title="Campus Tech Survey",
+            description="Survey",
+            confirmation_message=None,
+            email_mode=EmailMode.NONE,
+            fbzx="1",
+            fvv="1",
+            partial_response="[]",
+            pages=[FormPage(index=0, section_id=None, title="Page 1", fields=[f1, f2, f3])],
+            fields=[f1, f2, f3],
+        )
+        overrides_list = [
+            {"entry.1001": "Instructor", "entry.1002": "Wi-Fi"},
+            {"entry.1002": "Wi-Fi"},
+        ]
+        sys_msg, user_msg, alias_to_key = build_generation_prompts(
+            schema=schema,
+            user_input="Align feedback to role and connection.",
+            count=2,
+            overrides={},
+            overrides_list=overrides_list,
+            start_run_index=1,
+        )
+        self.assertIn("Pinned Per-Run Context", user_msg)
+        self.assertIn('Role="Instructor"', user_msg)
+        self.assertIn('Primary Connection="Wi-Fi"', user_msg)
+        # Role is only pinned on run 1, so it must stay in target fields for run 2;
+        # Primary Connection is pinned on all runs, so it is omitted from target fields.
+        prompted_keys = set(alias_to_key.values())
+        self.assertIn("entry.1001", prompted_keys)
+        self.assertIn("entry.1003", prompted_keys)
+        self.assertNotIn("entry.1002", prompted_keys)
+
+    def test_api_run_chunk_applies_per_run_overrides_list(self):
+        from gform.schema import EmailMode, FormField, FormOption, FormPage, FormSchema
+
+        f1 = FormField(
+            entry_id="2001",
+            key="entry.2001",
+            title="Role",
+            type_name="Multiple Choice",
+            raw_type=2,
+            required=True,
+            options=[FormOption("Student"), FormOption("Instructor")],
+        )
+        f2 = FormField(
+            entry_id="2002",
+            key="entry.2002",
+            title="Comment",
+            type_name="Short Answer",
+            raw_type=0,
+            required=True,
+        )
+        schema = FormSchema(
+            source_url="https://docs.google.com/forms/d/e/test/viewform",
+            resolved_url="https://docs.google.com/forms/d/e/test/viewform",
+            view_url="https://docs.google.com/forms/d/e/test/viewform",
+            post_url="https://docs.google.com/forms/d/e/test/formResponse",
+            title="Quota Test Form",
+            description="",
+            confirmation_message=None,
+            email_mode=EmailMode.NONE,
+            fbzx="1",
+            fvv="1",
+            partial_response="[]",
+            pages=[FormPage(index=0, section_id=None, title="Page 1", fields=[f1, f2])],
+            fields=[f1, f2],
+        )
+        fake_ai_res = AIGenerationResult(
+            answers_list=[
+                {"entry.2001": "Student", "entry.2002": "Lab Wi-Fi is fast for teaching."},
+                {"entry.2001": "Student", "entry.2002": "Campus study halls work well."},
+            ],
+            provider_used="mock",
+            model_used="mock-1",
+            is_ai=True,
+            notes=[],
+        )
+        from types import SimpleNamespace
+
+        fake_rec = SimpleNamespace(
+            key_id="k1",
+            key_prefix="test",
+            label="Test Key",
+            to_dict=lambda: {"key_id": "k1", "label": "Test Key", "remaining_runs": 100},
+        )
+        client = web_app.app.test_client()
+        with patch.object(web_app, "_authorize_key", return_value=fake_rec), \
+             patch.object(web_app.auth_manager, "log_usage"), \
+             patch.object(web_app, "generate_answer_batch", return_value=fake_ai_res) as gen_mock:
+            resp = client.post(
+                "/api/run-chunk",
+                headers={"X-Access-Key": "dummy"},
+                json={
+                    "url": schema.source_url,
+                    "form_index": 1,
+                    "schema": schema.to_dict(),
+                    "count": 2,
+                    "start_run_index": 1,
+                    "dry_run": True,
+                    "user_input": "Campus feedback",
+                    "overrides": {},
+                    "overrides_list": [{"entry.2001": "Instructor"}, {}],
+                    "ai": {"provider": "auto"},
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["records"]), 2)
+        self.assertEqual(data["records"][0]["readable_answers"]["Role"], "Instructor")
+        self.assertEqual(data["records"][1]["readable_answers"]["Role"], "Student")
+        self.assertEqual(
+            gen_mock.call_args.kwargs["overrides_list"],
+            [{"entry.2001": "Instructor"}, {}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

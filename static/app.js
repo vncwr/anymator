@@ -14,6 +14,7 @@ const state = {
   ollamaModels: [],
   inspectedForms: [],
   overridesByUrl: {},
+  distributionsByUrl: {},
   apiPool: [],
   accessKey: "",
   keyRecord: null,
@@ -299,6 +300,7 @@ function saveLocalSettings(syncDefault = true) {
     dry_run: els.dryRunToggle.checked,
     user_input: els.userInput.value,
     overrides_by_url: state.overridesByUrl,
+    distributions_by_url: state.distributionsByUrl,
   };
   try {
     // Authoritative per-tab storage so separate tabs in one browser never overwrite each other's keys/forms.
@@ -373,6 +375,9 @@ function loadLocalSettings() {
       if (saved.user_input !== undefined) els.userInput.value = saved.user_input;
       if (saved.overrides_by_url && typeof saved.overrides_by_url === "object") {
         state.overridesByUrl = saved.overrides_by_url;
+      }
+      if (saved.distributions_by_url && typeof saved.distributions_by_url === "object") {
+        state.distributionsByUrl = saved.distributions_by_url;
       }
     } else {
       // Pin initial values into this tab's sessionStorage immediately so edits in other tabs never alter it.
@@ -582,6 +587,130 @@ function setOverride(url, key, val) {
   saveLocalSettings(false);
 }
 
+function getFieldDistributions(url, key) {
+  const byUrl = state.distributionsByUrl[url];
+  if (!byUrl || !Array.isArray(byUrl[key])) return [];
+  return byUrl[key];
+}
+
+function setFieldDistributions(url, key, rules) {
+  if (!state.distributionsByUrl[url]) state.distributionsByUrl[url] = {};
+  if (!rules || !rules.length) {
+    delete state.distributionsByUrl[url][key];
+  } else {
+    state.distributionsByUrl[url][key] = rules;
+  }
+  saveLocalSettings(false);
+}
+
+function findInspectedField(url, key) {
+  for (const item of state.inspectedForms || []) {
+    if (!item || !item.ok || !item.schema) continue;
+    if (item.url !== url && item.schema.resolved_url !== url) continue;
+    const match = (item.schema.fields || []).find((f) => f.key === key);
+    if (match) return match;
+  }
+  return null;
+}
+
+function computeQuotaCount(rule, totalRuns) {
+  const amt = Math.max(0, Number(rule.amount || 0));
+  if (!amt) return 0;
+  if (rule.mode === "percent") return Math.round((amt / 100) * totalRuns);
+  return Math.round(amt);
+}
+
+function buildRunOverridesSchedule(url, schema, totalRuns, baseOverrides) {
+  if (!totalRuns || totalRuns < 1) return null;
+  const distMap =
+    state.distributionsByUrl[url] ||
+    (schema?.resolved_url ? state.distributionsByUrl[schema.resolved_url] : null) ||
+    {};
+  const entries = Object.entries(distMap).filter(
+    ([, rules]) =>
+      Array.isArray(rules) &&
+      rules.some((r) => r && String(r.value || "").trim() !== "" && Number(r.amount) > 0)
+  );
+  if (!entries.length) return null;
+
+  const schedule = Array.from({ length: totalRuns }, () => ({ ...(baseOverrides || {}) }));
+  entries.forEach(([fieldKey, rules]) => {
+    const slots = [];
+    let remaining = totalRuns;
+    for (const r of rules) {
+      const val = String(r?.value || "").trim();
+      if (!val || remaining <= 0) continue;
+      const wanted = Math.min(remaining, computeQuotaCount(r, totalRuns));
+      for (let i = 0; i < wanted; i++) slots.push(val);
+      remaining -= wanted;
+    }
+    while (slots.length < totalRuns) slots.push(null);
+    for (let i = slots.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = slots[i];
+      slots[i] = slots[j];
+      slots[j] = tmp;
+    }
+    for (let i = 0; i < totalRuns; i++) {
+      if (slots[i] !== null) schedule[i][fieldKey] = slots[i];
+    }
+  });
+  return schedule;
+}
+
+function renderQuotaBody(url, field) {
+  const rules = getFieldDistributions(url, field.key);
+  if (!rules.length) return "";
+  const selectable = (field.options || []).filter((o) => !o.is_other && o.label);
+  const totalRuns = Math.max(1, Number(els.runsPerForm?.value || 1));
+  let allocated = 0;
+  const rowsHtml = rules
+    .map((rule, idx) => {
+      const cnt = computeQuotaCount(rule, totalRuns);
+      allocated += cnt;
+      const valControl =
+        selectable.length > 0
+          ? `<select class="quota-val" data-url="${esc(url)}" data-key="${esc(field.key)}" data-idx="${idx}">
+              ${selectable
+                .map(
+                  (opt) =>
+                    `<option value="${esc(opt.label)}" ${rule.value === opt.label ? "selected" : ""}>${esc(
+                      opt.label
+                    )}</option>`
+                )
+                .join("")}
+            </select>`
+          : `<input class="quota-val" type="text" placeholder="Exact value..." value="${esc(
+              rule.value || ""
+            )}" data-url="${esc(url)}" data-key="${esc(field.key)}" data-idx="${idx}" />`;
+      return `
+        <div class="quota-rule">
+          ${valControl}
+          <input class="quota-amt" type="number" min="0" step="1" value="${esc(
+            String(rule.amount ?? 1)
+          )}" data-url="${esc(url)}" data-key="${esc(field.key)}" data-idx="${idx}" />
+          <select class="quota-mode" data-url="${esc(url)}" data-key="${esc(field.key)}" data-idx="${idx}">
+            <option value="count" ${rule.mode !== "percent" ? "selected" : ""}># Count</option>
+            <option value="percent" ${rule.mode === "percent" ? "selected" : ""}>% Pct</option>
+          </select>
+          <button type="button" class="btn btn-secondary btn-xs quota-del-btn" data-url="${esc(
+            url
+          )}" data-key="${esc(field.key)}" data-idx="${idx}" title="Remove quota">×</button>
+        </div>
+      `;
+    })
+    .join("");
+  const over = allocated > totalRuns;
+  const rem = Math.max(0, totalRuns - allocated);
+  const summaryText = over
+    ? `Allocated ${allocated} / ${totalRuns} runs (exceeds total runs; clamped to ${totalRuns})`
+    : `Allocated ${allocated} / ${totalRuns} runs (${rem} AI-varied)`;
+  return `
+    <div class="quota-list">${rowsHtml}</div>
+    <div class="quota-summary ${over ? "quota-warn" : ""}">${esc(summaryText)}</div>
+  `;
+}
+
 function renderOverrideInput(url, field) {
   const existing = (state.overridesByUrl[url] && state.overridesByUrl[url][field.key]) || "";
   const selectable = (field.options || []).filter((o) => !o.is_other);
@@ -703,6 +832,15 @@ function renderInspector(forms) {
                   <span class="muted-note">Override</span>
                   ${renderOverrideInput(item.url, f)}
                 </div>
+                <div class="quota-box" data-url="${esc(item.url)}" data-key="${esc(f.key)}">
+                  <div class="quota-header">
+                    <span class="muted-note">Distribution / Quotas</span>
+                    <button type="button" class="btn btn-secondary btn-xs quota-add-btn" data-url="${esc(
+                      item.url
+                    )}" data-key="${esc(f.key)}">+ Quota</button>
+                  </div>
+                  <div class="quota-body">${renderQuotaBody(item.url, f)}</div>
+                </div>
               </div>
             `;
           })
@@ -747,6 +885,83 @@ function renderInspector(forms) {
     });
   });
 }
+
+function refreshQuotaBoxEl(url, key) {
+  const field = findInspectedField(url, key);
+  if (!field) return;
+  const boxes = els.inspectorContent.querySelectorAll(".quota-box");
+  for (const box of boxes) {
+    if (box.dataset.url === url && box.dataset.key === key) {
+      const body = box.querySelector(".quota-body");
+      if (body) body.innerHTML = renderQuotaBody(url, field);
+      break;
+    }
+  }
+}
+
+els.inspectorContent.addEventListener("click", (e) => {
+  const addBtn = e.target.closest(".quota-add-btn");
+  if (addBtn) {
+    const url = addBtn.dataset.url;
+    const key = addBtn.dataset.key;
+    const field = findInspectedField(url, key);
+    const selectable = (field?.options || []).filter((o) => !o.is_other && o.label);
+    const rules = getFieldDistributions(url, key).slice();
+    rules.push({
+      value: (selectable[0] && selectable[0].label) || "",
+      mode: "count",
+      amount: 1,
+    });
+    setFieldDistributions(url, key, rules);
+    refreshQuotaBoxEl(url, key);
+    return;
+  }
+  const delBtn = e.target.closest(".quota-del-btn");
+  if (delBtn) {
+    const url = delBtn.dataset.url;
+    const key = delBtn.dataset.key;
+    const idx = Number(delBtn.dataset.idx);
+    const rules = getFieldDistributions(url, key).slice();
+    if (!Number.isNaN(idx) && idx >= 0 && idx < rules.length) {
+      rules.splice(idx, 1);
+      setFieldDistributions(url, key, rules);
+      refreshQuotaBoxEl(url, key);
+    }
+  }
+});
+
+els.inspectorContent.addEventListener("change", (e) => {
+  const target = e.target;
+  if (
+    !target.classList.contains("quota-val") &&
+    !target.classList.contains("quota-amt") &&
+    !target.classList.contains("quota-mode")
+  ) {
+    return;
+  }
+  const url = target.dataset.url;
+  const key = target.dataset.key;
+  const idx = Number(target.dataset.idx);
+  const rules = getFieldDistributions(url, key).slice();
+  if (Number.isNaN(idx) || idx < 0 || idx >= rules.length) return;
+  const updated = { ...rules[idx] };
+  if (target.classList.contains("quota-val")) updated.value = target.value.trim();
+  if (target.classList.contains("quota-amt")) updated.amount = Math.max(0, Number(target.value || 0));
+  if (target.classList.contains("quota-mode")) updated.mode = target.value === "percent" ? "percent" : "count";
+  rules[idx] = updated;
+  setFieldDistributions(url, key, rules);
+  refreshQuotaBoxEl(url, key);
+});
+
+els.runsPerForm?.addEventListener("input", () => {
+  els.inspectorContent.querySelectorAll(".quota-box").forEach((box) => {
+    const url = box.dataset.url;
+    const key = box.dataset.key;
+    if (getFieldDistributions(url, key).length) {
+      refreshQuotaBoxEl(url, key);
+    }
+  });
+});
 
 function renderPreviews(data) {
   els.previewEmpty.classList.add("hidden");
@@ -1096,6 +1311,14 @@ els.previewBtn.addEventListener("click", async () => {
     return;
   }
   const targetUrl = urls[0];
+  const previewCount = Math.min(2, Number(els.runsPerForm.value || 1));
+  const inspectedMatch = (state.inspectedForms || []).find(
+    (f) => f && f.ok && (f.url === targetUrl || f.schema?.resolved_url === targetUrl)
+  );
+  const basePreviewOvr = state.overridesByUrl[targetUrl] || {};
+  const previewSchedule = inspectedMatch
+    ? buildRunOverridesSchedule(targetUrl, inspectedMatch.schema, previewCount, basePreviewOvr)
+    : null;
   els.previewBtn.disabled = true;
   els.previewBtn.textContent = "Generating...";
   switchTab("preview");
@@ -1106,8 +1329,9 @@ els.previewBtn.addEventListener("click", async () => {
       body: JSON.stringify({
         url: targetUrl,
         user_input: els.userInput.value,
-        overrides: state.overridesByUrl[targetUrl] || {},
-        count: Math.min(2, Number(els.runsPerForm.value || 1)),
+        overrides: basePreviewOvr,
+        overrides_list: previewSchedule || undefined,
+        count: previewCount,
         ai: getAiPayload(),
       }),
     });
@@ -1262,18 +1486,24 @@ els.startBtn.addEventListener("click", async () => {
       }
 
       const chunkSz = computeClientBatchSize(schema, aiPayload);
+      const baseOverrides = state.overridesByUrl[item.url] || state.overridesByUrl[schema.resolved_url] || {};
+      const runSchedule = buildRunOverridesSchedule(item.url, schema, runsPerForm, baseOverrides);
       let rem = runsPerForm;
+      let offset = 0;
       while (rem > 0) {
         const c = Math.min(chunkSz, rem);
+        const chunkOverridesList = runSchedule ? runSchedule.slice(offset, offset + c) : null;
         tasks.push({
           url: item.url,
           formIndex,
           schema,
           count: c,
           startRunIndex: globalIndex,
-          overrides: state.overridesByUrl[item.url] || state.overridesByUrl[schema.resolved_url] || {},
+          overrides: baseOverrides,
+          overridesList: chunkOverridesList,
         });
         globalIndex += c;
+        offset += c;
         rem -= c;
       }
     });
@@ -1311,6 +1541,7 @@ els.startBtn.addEventListener("click", async () => {
                   dry_run: dryRun,
                   user_input: els.userInput.value,
                   overrides: task.overrides,
+                  overrides_list: task.overridesList || undefined,
                   ai: aiPayload,
                 }),
               });

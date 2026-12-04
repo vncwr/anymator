@@ -617,6 +617,50 @@ textarea:focus {
   margin-top: 8px;
 }
 
+.quota-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quota-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quota-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quota-rule {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) 82px 84px 28px;
+  align-items: center;
+  gap: 6px;
+}
+
+.quota-summary {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.quota-summary.quota-warn {
+  color: #f59e0b;
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .metrics {
   display: flex;
   flex-wrap: wrap;
