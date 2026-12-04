@@ -585,15 +585,18 @@ class TestAIEngineHelpers(unittest.TestCase):
         # 1. AI returning placeholder/blank for free-text department/program falls back to NEMSU-Cantilan lists,
         # while Dropdown/Choice fields strictly keep the form's own list.
         def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
-            self.assertIn("Department of Computer Studies (DCS)", usr_m)
-            self.assertIn("BIndTech", usr_m)
+            self.assertIn("Departments: DCS, DBM, CCJE, DGTT, DIT", usr_m)
+            self.assertIn("BSTM", usr_m)
+            self.assertIn("BSHM", usr_m)
+            self.assertNotIn("BSEd", usr_m)
             return '{"f0": "N/A", "f1": "", "f2": "Track Beta", "f3": "Custom Dept B"}', "groq", "llama-3.1-8b-instant"
 
         with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke):
             res = generate_answer_batch(schema, "Students", 1, AIConfig(provider="groq", api_key="k1"), start_run_index=2)
         ans = res.answers_list[0]
-        self.assertIn(ans["entry.201"], NEMSU_CANTILAN_DEPARTMENTS)
+        self.assertIn(ans["entry.201"], ("DCS", "DBM", "CCJE", "DGTT", "DIT"))
         self.assertIn(ans["entry.202"], NEMSU_CANTILAN_PROGRAMS)
+        self.assertNotIn("BSEd", NEMSU_CANTILAN_PROGRAMS)
         tuples, readable, _ = build_submission_payload(schema, ans)
         kv = dict(tuples)
         self.assertIn(kv["entry.201"], NEMSU_CANTILAN_DEPARTMENTS)
@@ -601,21 +604,30 @@ class TestAIEngineHelpers(unittest.TestCase):
         self.assertEqual(kv["entry.203"], "Track Beta")
         self.assertEqual(kv["entry.204"], "Custom Dept B")
 
+        # Verbose NEMSU department name from AI normalizes to exact department code (DCS/DBM/CCJE/DGTT/DIT)
+        with patch(
+            "gform.ai_engine._invoke_single_provider",
+            return_value=('{"f0": "College of Criminal Justice Education", "f1": "BSHM", "f2": "Track Alpha", "f3": "Custom Dept A"}', "groq", "llama-3.1-8b-instant"),
+        ):
+            res_verbose = generate_answer_batch(schema, "Students", 1, AIConfig(provider="groq", api_key="k1"))
+        self.assertEqual(res_verbose.answers_list[0]["entry.201"], "CCJE")
+        self.assertEqual(res_verbose.answers_list[0]["entry.202"], "BSHM")
+
         # 2. Direct validator normalization fills empty/placeholder free-text values only when no options list exists
         tuples_norm, _, _ = build_submission_payload(
             schema,
             {"entry.201": "N/A", "entry.202": "", "entry.203": "Track Alpha", "entry.204": "Custom Dept A"},
         )
         kv_norm = dict(tuples_norm)
-        self.assertIn(kv_norm["entry.201"], NEMSU_CANTILAN_DEPARTMENTS)
+        self.assertIn(kv_norm["entry.201"], ("DCS", "DBM", "CCJE", "DGTT", "DIT"))
         self.assertIn(kv_norm["entry.202"], NEMSU_CANTILAN_PROGRAMS)
         self.assertEqual(kv_norm["entry.203"], "Track Alpha")
         self.assertEqual(kv_norm["entry.204"], "Custom Dept A")
 
-        # 3. Heuristic fallback picks NEMSU-Cantilan departments & programs cleanly for non-list fields
+        # 3. Heuristic fallback covers all 10 programs (with BSTM & BSHM, without BSEd) and all 5 departments
         fb_rows = heuristic_fallback_answers(schema, 12, start_index=1)
-        self.assertEqual(len({r["entry.202"] for r in fb_rows}), len(NEMSU_CANTILAN_PROGRAMS))
-        self.assertTrue(all(r["entry.201"] in NEMSU_CANTILAN_DEPARTMENTS for r in fb_rows))
+        self.assertEqual({r["entry.202"] for r in fb_rows}, set(NEMSU_CANTILAN_PROGRAMS))
+        self.assertEqual({r["entry.201"] for r in fb_rows}, {"DCS", "DBM", "CCJE", "DGTT", "DIT"})
         self.assertTrue(all(r["entry.204"] in ("Custom Dept A", "Custom Dept B") for r in fb_rows))
 
 

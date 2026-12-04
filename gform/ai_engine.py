@@ -540,22 +540,46 @@ def _record_identity_tokens(tokens: list[str], full_norm: str, email_low: str = 
 
 
 _NEMSU_PROGRAM_TO_DEPARTMENT: dict[str, str] = {
-    "BSCS": "Department of Computer Studies (DCS)",
-    "BSIT": "Department of Computer Studies (DCS)",
-    "BSCpE": "Department of Computer Studies (DCS)",
-    "BIndTech": "Department of Industrial Technology (DIT)",
-    "BSEd": "Department of Teacher Education (DTE)",
-    "BTLEd": "Department of Teacher Education (DTE)",
-    "BTVTEd": "Department of Teacher Education (DTE)",
-    "BSBA": "Department of Business Management (DBM)",
-    "BSHM": "Department of Business Management (DBM)",
-    "BSTM": "Department of Business Management (DBM)",
-    "BSCrim": "Department of Criminal Justice Education (DCJE)",
+    "BSCS": "DCS",
+    "BSIT": "DCS",
+    "BSCpE": "DCS",
+    "BIndTech": "DIT",
+    "BSTM": "DBM",
+    "BSHM": "DBM",
+    "BSBA": "DBM",
+    "BTLEd": "DGTT",
+    "BTVTEd": "DGTT",
+    "BSCrim": "CCJE",
 }
+
+_NEMSU_DEPARTMENT_PHRASES: tuple[tuple[str, str], ...] = (
+    ("computer studies", "DCS"),
+    ("business management", "DBM"),
+    ("business administration", "DBM"),
+    ("hospitality", "DBM"),
+    ("tourism", "DBM"),
+    ("criminal justice", "CCJE"),
+    ("criminology", "CCJE"),
+    ("general teacher", "DGTT"),
+    ("teacher training", "DGTT"),
+    ("teacher education", "DGTT"),
+    ("industrial technology", "DIT"),
+)
 
 _ACADEMIC_PLACEHOLDERS: frozenset[str] = frozenset(
     {"", "n/a", "na", "none", "null", "unknown", "realistic value", "sample", "placeholder", "-"}
 )
+
+
+def _normalize_nemsu_department(raw: str) -> str:
+    low = raw.strip().lower()
+    for code in NEMSU_CANTILAN_DEPARTMENTS:
+        if low == code.lower() or f"({code.lower()})" in low:
+            return code
+    for phrase, code in _NEMSU_DEPARTMENT_PHRASES:
+        if phrase in low:
+            return code
+    return raw.strip()
 
 
 def _pick_coherent_nemsu_academic_pair(seed: int) -> tuple[str, str]:
@@ -594,6 +618,8 @@ def _apply_nemsu_academic_fallbacks(
             raw_val = str(row.get(df.key) or "").strip()
             if raw_val.lower() in _ACADEMIC_PLACEHOLDERS:
                 row[df.key] = paired_dept
+            else:
+                row[df.key] = _normalize_nemsu_department(raw_val)
 
     return rows
 
@@ -773,7 +799,8 @@ def build_generation_prompts(
             "For required short-text fields (e.g. age, program/course, department), give realistic domain-fit values (never 'N/A' or blank). "
             "For ALL email fields, ALWAYS output a realistic '@gmail.com' address (never '@example.com'). "
             "Give each respondent a unique full name with different first AND last names from other respondents (never repeat Maria, Mika, Santos, Juan, Dela Cruz, Alex, or Sam). "
-            "For free-text course/program fields without an options list, use abbreviated codes (e.g., BSCS, BSIT, BSCpE, BIndTech, BSEd, BTLEd, BTVTEd, BSBA, BSHM, BSTM, BSCrim). "
+            "For free-text course/program fields without an options list, use abbreviated codes (e.g., BSCS, BSIT, BSCpE, BIndTech, BSTM, BSHM, BTLEd, BTVTEd, BSBA, BSCrim). "
+            "For free-text department fields without an options list, use exact codes: DCS, DBM, CCJE, DGTT, or DIT. "
             "If the form asks not to enter a real name or a name field is optional, leave it blank ''. "
             + diversity_line
         ),

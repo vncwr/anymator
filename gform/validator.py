@@ -68,14 +68,14 @@ _PROGRAM_ABBREVIATIONS: list[tuple[str, str]] = [
     ("architecture", "BSArch"),
 ]
 
-# Verified against official nemsu.edu.ph Cantilan Campus academic units & offerings.
+# NEMSU-Cantilan Campus academic departments and programs (without BSEd, using BSTM/BSHM).
 # Used only as fallback when a form asks for department or program/course without a selectable option list.
 NEMSU_CANTILAN_DEPARTMENTS: tuple[str, ...] = (
-    "Department of Computer Studies (DCS)",
-    "Department of Industrial Technology (DIT)",
-    "Department of Teacher Education (DTE)",
-    "Department of Business Management (DBM)",
-    "Department of Criminal Justice Education (DCJE)",
+    "DCS",
+    "DBM",
+    "CCJE",
+    "DGTT",
+    "DIT",
 )
 
 NEMSU_CANTILAN_PROGRAMS: tuple[str, ...] = (
@@ -83,12 +83,11 @@ NEMSU_CANTILAN_PROGRAMS: tuple[str, ...] = (
     "BSIT",
     "BSCpE",
     "BIndTech",
-    "BSEd",
+    "BSTM",
+    "BSHM",
     "BTLEd",
     "BTVTEd",
     "BSBA",
-    "BSHM",
-    "BSTM",
     "BSCrim",
 )
 
