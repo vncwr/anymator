@@ -46,7 +46,7 @@
         <div class="hero-grid">
           <article class="hero-card">
             <h2>Schema &amp; Overrides</h2>
-            <p>Reads grids, branching paths, validation rules, and Server Actions with per-field overrides.</p>
+            <p>Reads grids, branching paths, validation rules, and exact per-field quotas or percentages.</p>
           </article>
           <article class="hero-card">
             <h2>Pooled Parallel AI</h2>
@@ -89,58 +89,63 @@
             <div id="keyStatusBanner" class="micro-note">Enter an authorized key or request one for admin approval.</div>
           </div>
 
-          <div class="field">
-            <div class="label-row">
-              <label for="formUrls">Form URLs</label>
-              <span class="muted-note">One per line</span>
-            </div>
-            <textarea
-              id="formUrls"
-              rows="2"
-              placeholder="https://docs.google.com/forms/d/e/.../viewform or custom Next.js survey URL"
-            ></textarea>
-          </div>
-
-          <div class="row-inline">
-            <div class="field compact">
-              <label for="runsPerForm">Runs (N)</label>
-              <input id="runsPerForm" type="number" min="1" max="2000" value="5">
-            </div>
-            <div class="field compact">
-              <label for="concurrency">Workers</label>
-              <input id="concurrency" type="number" min="1" max="8" value="1" title="Parallel worker threads (1-8)">
-            </div>
-            <label class="toggle-check" for="dryRunToggle">
-              <input id="dryRunToggle" type="checkbox">
-              <span>Dry run</span>
-            </label>
-          </div>
-
-          <div class="field">
-            <div class="label-row">
-              <label for="userInput">Context &amp; Instructions</label>
-              <div class="preset-links">
-                <button type="button" class="text-chip" data-preset="student">Students</button>
-                <button type="button" class="text-chip" data-preset="positive">Positive</button>
-                <button type="button" class="text-chip" data-preset="balanced">Balanced</button>
-                <button type="button" class="text-chip" data-preset="qa">QA</button>
+          <div class="sidebar-section">
+            <div class="section-kicker">Target &amp; Batch</div>
+            <div class="field">
+              <div class="label-row">
+                <label for="formUrls">Form URLs</label>
+                <span class="muted-note">One per line</span>
               </div>
+              <textarea
+                id="formUrls"
+                rows="2"
+                placeholder="https://docs.google.com/forms/d/e/.../viewform or custom Next.js survey URL"
+              ></textarea>
             </div>
-            <textarea
-              id="userInput"
-              rows="3"
-              placeholder="Describe the target persona, tone, constraints, or topic..."
-            ></textarea>
+
+            <div class="row-inline">
+              <div class="field compact">
+                <label for="runsPerForm">Runs (N)</label>
+                <input id="runsPerForm" type="number" min="1" max="2000" value="5">
+              </div>
+              <div class="field compact">
+                <label for="concurrency">Workers</label>
+                <input id="concurrency" type="number" min="1" max="8" value="1" title="Parallel worker threads (1-8)">
+              </div>
+              <label class="toggle-check" for="dryRunToggle">
+                <input id="dryRunToggle" type="checkbox">
+                <span>Dry run</span>
+              </label>
+            </div>
           </div>
 
-          <div class="field">
-            <div class="label-row">
-              <label for="aiProvider">AI Model</label>
-              <button type="button" id="testAiBtn" class="link-btn">Test connection</button>
+          <div class="sidebar-section">
+            <div class="section-kicker">Prompt &amp; AI</div>
+            <div class="field">
+              <div class="label-row">
+                <label for="userInput">Context &amp; Instructions</label>
+                <div class="preset-links">
+                  <button type="button" class="text-chip" data-preset="student">Students</button>
+                  <button type="button" class="text-chip" data-preset="positive">Positive</button>
+                  <button type="button" class="text-chip" data-preset="balanced">Balanced</button>
+                  <button type="button" class="text-chip" data-preset="qa">QA</button>
+                </div>
+              </div>
+              <textarea
+                id="userInput"
+                rows="3"
+                placeholder="Describe the target persona, tone, constraints, or topic..."
+              ></textarea>
             </div>
-            <select id="aiProvider"></select>
-            <p id="providerDesc" class="micro-note"></p>
-          </div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="aiProvider">AI Model</label>
+                <button type="button" id="testAiBtn" class="link-btn">Test connection</button>
+              </div>
+              <select id="aiProvider"></select>
+              <p id="providerDesc" class="micro-note"></p>
+            </div>
 
           <div id="providerExtraGroup" class="subgrid hidden">
             <div class="field">
@@ -170,6 +175,7 @@
           </div>
 
           <div id="aiTestResult" class="inline-note hidden"></div>
+          </div>
 
           <details class="advanced-box">
             <summary>Advanced options</summary>

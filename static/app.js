@@ -693,7 +693,7 @@ function renderQuotaBody(url, field) {
             <option value="count" ${rule.mode !== "percent" ? "selected" : ""}># Count</option>
             <option value="percent" ${rule.mode === "percent" ? "selected" : ""}>% Pct</option>
           </select>
-          <button type="button" class="btn btn-secondary btn-xs quota-del-btn" data-url="${esc(
+          <button type="button" class="btn btn-ghost btn-xs quota-del-btn" data-url="${esc(
             url
           )}" data-key="${esc(field.key)}" data-idx="${idx}" title="Remove quota">×</button>
         </div>
@@ -835,7 +835,7 @@ function renderInspector(forms) {
                 <div class="quota-box" data-url="${esc(item.url)}" data-key="${esc(f.key)}">
                   <div class="quota-header">
                     <span class="muted-note">Distribution / Quotas</span>
-                    <button type="button" class="btn btn-secondary btn-xs quota-add-btn" data-url="${esc(
+                    <button type="button" class="btn btn-ghost btn-xs quota-add-btn" data-url="${esc(
                       item.url
                     )}" data-key="${esc(f.key)}">+ Quota</button>
                   </div>
@@ -869,6 +869,7 @@ function renderInspector(forms) {
           <span class="pill pill-ok">${s.page_count} page(s)</span>
           <span class="pill">${s.field_count} field(s)</span>
           <span class="pill">${esc(s.email_mode_name)}</span>
+          <button type="button" class="btn btn-ghost btn-xs form-clear-rules-btn" data-url="${esc(item.url)}">Reset rules</button>
         </div>
       </div>
       ${s.description ? `<p class="micro-note">${esc(s.description)}</p>` : ""}
@@ -900,6 +901,15 @@ function refreshQuotaBoxEl(url, key) {
 }
 
 els.inspectorContent.addEventListener("click", (e) => {
+  const clearBtn = e.target.closest(".form-clear-rules-btn");
+  if (clearBtn) {
+    const url = clearBtn.dataset.url;
+    delete state.overridesByUrl[url];
+    delete state.distributionsByUrl[url];
+    saveLocalSettings(false);
+    renderInspector(state.inspectedForms);
+    return;
+  }
   const addBtn = e.target.closest(".quota-add-btn");
   if (addBtn) {
     const url = addBtn.dataset.url;
