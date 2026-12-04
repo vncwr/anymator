@@ -1237,6 +1237,188 @@ class TestAuthAdminAndVercel(unittest.TestCase):
         self.assertEqual(res.get_json()["ok"], False)
         self.assertIn("boom", res.get_json()["error"])
 
+    def test_submit_retries_transient_503_then_succeeds(self) -> None:
+        from gform.submitter import submit_form_payload
+
+        data = [None, [None, [[1, "Name", None, 0, [[1001, None, 1]]]], None, None, None, None, None, None, "Retry Form"]]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/x/viewform",
+            "https://docs.google.com/forms/d/e/x/viewform",
+            _wrap_fb_html(data),
+        )
+        post_calls = 0
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            nonlocal post_calls
+            if req.method == "GET":
+                return httpx.Response(200, text="<input type='hidden' name='fbzx' value='tk-1'>")
+            post_calls += 1
+            if post_calls == 1:
+                return httpx.Response(503, text="Service Unavailable")
+            return httpx.Response(200, text="<div>Your response has been recorded.</div>")
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        tuples, _, _ = build_submission_payload(schema, {"entry.1001": "Jane"})
+        with patch("gform.submitter.httpx.Client", side_effect=fake_client), patch(
+            "gform.submitter.time.sleep"
+        ) as mocked_sleep:
+            res = submit_form_payload(schema, tuples, fresh_session=True)
+
+        self.assertTrue(res.ok)
+        self.assertEqual(post_calls, 2)
+        mocked_sleep.assert_called_once()
+
+    def test_devtoolbox_dynamic_slice_size_on_multi_count_and_500_plus_cap(self) -> None:
+        raw_items = [
+            [i + 1, f"Q{i + 1}", None, 0, [[2000 + i, None, 1]]]
+            for i in range(12)
+        ]
+        data = [None, [None, raw_items, None, None, None, None, None, None, "Multi Count"]]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/mc/viewform",
+            "https://docs.google.com/forms/d/e/mc/viewform",
+            _wrap_fb_html(data),
+        )
+
+        slice_field_counts: list[int] = []
+
+        def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            keys = [f"f{k}" for k in range(12) if f'"f{k}"' in usr_m]
+            slice_field_counts.append(len(keys))
+            rows = [{k: f"Ans {r}-{k}" for k in keys} for r in range(2)]
+            return json.dumps(rows), "devtoolbox", "llama-3.2-3b-instruct"
+
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke):
+            res = generate_answer_batch(schema, "Test", 2, AIConfig(provider="devtoolbox"))
+
+        self.assertEqual(len(res.answers_list), 2)
+        self.assertEqual(len(res.answers_list[0]), 12)
+        # count=2 splits 12 fields into 5 + 5 + 2 instead of one 24-pair slice
+        self.assertEqual(sorted(slice_field_counts), [2, 5, 5])
+
+        # Local /api/jobs cap raised above 500 up to 2000
+        raw_key, _, _ = _use_isolated_auth(self)
+        client = web_app.app.test_client()
+        captured_runs: list[int] = []
+
+        class _DummyJob:
+            job_id = "job_cap"
+
+            def summary(self):
+                return {"job_id": "job_cap", "status": "running"}
+
+        def fake_start_job(**kwargs):
+            captured_runs.append(kwargs["runs_per_form"])
+            return _DummyJob()
+
+        with patch.object(web_app.job_manager, "start_job", side_effect=fake_start_job):
+            r = client.post(
+                "/api/jobs",
+                headers={"X-Access-Key": raw_key},
+                json={
+                    "urls": ["https://docs.google.com/forms/d/e/mc/viewform"],
+                    "runs_per_form": 1000,
+                    "dry_run": True,
+                },
+            )
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(captured_runs, [1000])
+
+    def test_azure_foundry_responses_endpoint_and_fallback(self) -> None:
+        from gform.ai_engine import _call_openai_compatible, _resolve_openai_endpoint
+
+        az_url = "https://ttsfacelessyt-resource.services.ai.azure.com/openai/v1/responses"
+        ep, is_resp, host = _resolve_openai_endpoint(az_url)
+        self.assertEqual(ep, az_url)
+        self.assertTrue(is_resp)
+        self.assertEqual(host, "ttsfacelessyt-resource.services.ai.azure.com")
+
+        ep2, is_resp2, _ = _resolve_openai_endpoint("https://api.example.org/v1/")
+        self.assertEqual(ep2, "https://api.example.org/v1/chat/completions")
+        self.assertFalse(is_resp2)
+
+        captured: list[tuple[str, dict, dict]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.read().decode("utf-8"))
+            captured.append((str(req.url), dict(req.headers), body))
+            if body.get("model") == "custom-reasoning-deploy":
+                if "api-key" in req.headers and len(captured) == 1:
+                    return httpx.Response(401, json={"error": "Use bearer"})
+                if "temperature" in body:
+                    return httpx.Response(400, json={"error": "Unsupported parameter: 'temperature'"})
+                return httpx.Response(200, json={"model": "custom-reasoning-deploy", "output_text": '{"f0": "Blue"}'})
+            if str(req.url).endswith("/responses"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "resp_1",
+                        "model": "gpt-5-mini",
+                        "output": [
+                            {"type": "reasoning", "summary": []},
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": '{"f0": "Cobalt Blue"}'}],
+                            },
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"f0": "Emerald Green"}'}}]},
+            )
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        data = [None, [None, [[1, "Favorite Color", None, 0, [[1001, None, 1]]]], None, None, None, None, None, None, "Azure Test"]]
+        schema = parse_form_html("https://docs.google.com/forms/d/e/az/viewform", "https://docs.google.com/forms/d/e/az/viewform", _wrap_fb_html(data))
+
+        with patch("gform.ai_engine.httpx.Client", side_effect=fake_client):
+            # 1. Custom deployment triggering 401 api-key -> Bearer fallback AND 400 temperature strip
+            txt, used_m = _call_openai_compatible(az_url, "sys", "usr", "custom-reasoning-deploy", "my-az-key")
+            self.assertEqual(txt, '{"f0": "Blue"}')
+            self.assertEqual(used_m, "custom-reasoning-deploy")
+
+            # 2. Full generate_answer_batch hitting Azure Foundry /openai/v1/responses with gpt-5-mini
+            res = generate_answer_batch(
+                schema,
+                "Test",
+                1,
+                AIConfig(provider="custom", base_url=az_url, model="gpt-5-mini", api_key="az-secret"),
+            )
+            self.assertEqual(res.provider_used, "custom")
+            self.assertEqual(res.answers_list[0]["entry.1001"], "Cobalt Blue")
+
+            # 3. Standard /v1/chat/completions still works
+            txt_std, _ = _call_openai_compatible("https://api.example.org/v1", "sys", "usr", "gpt-4o-mini", "sk-std")
+            self.assertEqual(txt_std, '{"f0": "Emerald Green"}')
+
+        # Verify request formats sent on Azure gpt-5-mini call (index 3) and standard call (index 4)
+        az_url_sent, az_hdrs, az_body = captured[3]
+        self.assertEqual(az_url_sent, az_url)
+        self.assertEqual(az_hdrs.get("api-key"), "az-secret")
+        self.assertIn("Output ONLY valid raw JSON", az_body.get("instructions", ""))
+        self.assertIn("Title: Azure Test", az_body.get("input", ""))
+        self.assertNotIn("temperature", az_body)
+        self.assertNotIn("messages", az_body)
+
+        std_url_sent, std_hdrs, std_body = captured[4]
+        self.assertEqual(std_url_sent, "https://api.example.org/v1/chat/completions")
+        self.assertEqual(std_hdrs.get("authorization"), "Bearer sk-std")
+        self.assertIn("messages", std_body)
+
 
 if __name__ == "__main__":
     unittest.main()

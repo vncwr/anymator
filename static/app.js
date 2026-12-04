@@ -34,6 +34,7 @@ const els = {
   authHeaderPill: document.getElementById("authHeaderPill"),
   themeToggleBtn: document.getElementById("themeToggleBtn"),
   accessKeyInput: document.getElementById("accessKeyInput"),
+  clearTabKeysBtn: document.getElementById("clearTabKeysBtn"),
   verifyKeyBtn: document.getElementById("verifyKeyBtn"),
   toggleKeyReqBtn: document.getElementById("toggleKeyReqBtn"),
   requestKeyDrawer: document.getElementById("requestKeyDrawer"),
@@ -197,6 +198,7 @@ function updateKeyUI(rec, errorMsg = "") {
     els.keyStatusBanner.className = "inline-note is-err";
     els.keyStatusBanner.textContent = errorMsg || "Invalid access key.";
     if (els.heroKeyNote) els.heroKeyNote.textContent = errorMsg || "Saved key is invalid";
+    updateDocumentTitle();
     return;
   }
 
@@ -205,7 +207,7 @@ function updateKeyUI(rec, errorMsg = "") {
     els.authHeaderPill.className = "pill pill-ok";
     els.authHeaderPill.textContent = `${rec.key_prefix} · ${quotaStr}`;
     els.keyStatusBanner.className = "inline-note is-ok";
-    els.keyStatusBanner.textContent = `Authorized (${rec.label || rec.key_prefix}) · ${quotaStr} · max ${rec.max_ips || "∞"} IP(s)`;
+    els.keyStatusBanner.textContent = `Authorized (${rec.label || rec.key_prefix}) · ${quotaStr} · max ${rec.max_ips || "∞"} IP(s) · Tab isolated`;
     if (els.heroKeyNote) els.heroKeyNote.textContent = `Key ready (${quotaStr})`;
   } else if (rec.status === "pending") {
     els.authHeaderPill.className = "pill pill-warn";
@@ -220,6 +222,18 @@ function updateKeyUI(rec, errorMsg = "") {
     els.keyStatusBanner.textContent = `Key ${rec.key_prefix} was revoked by admin.`;
     if (els.heroKeyNote) els.heroKeyNote.textContent = `Key ${rec.key_prefix} revoked`;
   }
+  updateDocumentTitle();
+}
+
+function updateDocumentTitle(progressLabel = "") {
+  const keyBadge =
+    state.keyRecord?.key_prefix || (state.accessKey ? `${state.accessKey.slice(0, 11)}...` : "No Key");
+  const formTitle = state.inspectedForms?.[0]?.schema?.title || "";
+  const parts = [keyBadge];
+  if (progressLabel) parts.push(progressLabel);
+  if (formTitle) parts.push(formTitle.slice(0, 32));
+  parts.push("GForm Automator");
+  document.title = parts.join(" · ");
 }
 
 async function verifyCurrentKey(silent = false) {
@@ -260,34 +274,73 @@ function getAiPayload() {
   };
 }
 
-function saveLocalSettings() {
+const TAB_STORAGE_KEY = "gform_automator_tab_prefs_v1";
+const DEFAULT_STORAGE_KEY = "gform_automator_prefs";
+
+function saveLocalSettings(syncDefault = true) {
+  const tabPayload = {
+    access_key: els.accessKeyInput.value.trim(),
+    provider: els.aiProvider.value,
+    model: els.aiModel.value,
+    base_url: els.aiBaseUrl.value,
+    api_key: els.aiApiKey.value,
+    concurrency: els.concurrency.value,
+    diversity: els.diversityMode.value,
+    batch_size: els.batchSize.value,
+    allow_fallback: els.allowFallbackToggle.checked,
+    api_pool: state.apiPool,
+    form_urls: els.formUrls.value,
+    runs_per_form: els.runsPerForm.value,
+    delay_seconds: els.delaySeconds.value,
+    jitter_seconds: els.jitterSeconds.value,
+    dry_run: els.dryRunToggle.checked,
+    user_input: els.userInput.value,
+    overrides_by_url: state.overridesByUrl,
+  };
   try {
-    localStorage.setItem(
-      "gform_automator_prefs",
-      JSON.stringify({
-        access_key: els.accessKeyInput.value.trim(),
-        provider: els.aiProvider.value,
-        model: els.aiModel.value,
-        base_url: els.aiBaseUrl.value,
-        api_key: els.aiApiKey.value,
-        concurrency: els.concurrency.value,
-        diversity: els.diversityMode.value,
-        batch_size: els.batchSize.value,
-        allow_fallback: els.allowFallbackToggle.checked,
-        api_pool: state.apiPool,
-      })
-    );
+    // Authoritative per-tab storage so separate tabs in one browser never overwrite each other's keys/forms.
+    sessionStorage.setItem(TAB_STORAGE_KEY, JSON.stringify(tabPayload));
   } catch {
     // Ignore storage errors
+  }
+  if (syncDefault) {
+    try {
+      localStorage.setItem(
+        DEFAULT_STORAGE_KEY,
+        JSON.stringify({
+          access_key: tabPayload.access_key,
+          provider: tabPayload.provider,
+          model: tabPayload.model,
+          base_url: tabPayload.base_url,
+          api_key: tabPayload.api_key,
+          concurrency: tabPayload.concurrency,
+          diversity: tabPayload.diversity,
+          batch_size: tabPayload.batch_size,
+          allow_fallback: tabPayload.allow_fallback,
+          api_pool: tabPayload.api_pool,
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
   }
 }
 
 function loadLocalSettings() {
   try {
-    const raw = localStorage.getItem("gform_automator_prefs");
+    let raw = null;
+    try {
+      raw = sessionStorage.getItem(TAB_STORAGE_KEY);
+    } catch {
+      raw = null;
+    }
+    const fromTab = Boolean(raw);
+    if (!raw) {
+      raw = localStorage.getItem(DEFAULT_STORAGE_KEY);
+    }
     if (!raw) return;
     const saved = JSON.parse(raw);
-    if (saved.access_key) {
+    if (saved.access_key !== undefined) {
       els.accessKeyInput.value = saved.access_key;
       state.accessKey = saved.access_key;
     }
@@ -303,6 +356,20 @@ function loadLocalSettings() {
     }
     if (Array.isArray(saved.api_pool)) {
       state.apiPool = saved.api_pool;
+    }
+    if (fromTab) {
+      if (saved.form_urls !== undefined) els.formUrls.value = saved.form_urls;
+      if (saved.runs_per_form) els.runsPerForm.value = saved.runs_per_form;
+      if (saved.delay_seconds !== undefined) els.delaySeconds.value = saved.delay_seconds;
+      if (saved.jitter_seconds !== undefined) els.jitterSeconds.value = saved.jitter_seconds;
+      if (saved.dry_run !== undefined) els.dryRunToggle.checked = Boolean(saved.dry_run);
+      if (saved.user_input !== undefined) els.userInput.value = saved.user_input;
+      if (saved.overrides_by_url && typeof saved.overrides_by_url === "object") {
+        state.overridesByUrl = saved.overrides_by_url;
+      }
+    } else {
+      // Pin initial values into this tab's sessionStorage immediately so edits in other tabs never alter it.
+      saveLocalSettings(false);
     }
   } catch {
     // Ignore malformed prefs
@@ -349,7 +416,11 @@ function renderPoolRows() {
         needsUrl
           ? `<input type="text" class="pool-url" value="${esc(
               entry.base_url || (entry.provider === "ollama" ? "http://localhost:11434" : "")
-            )}" placeholder="Base URL">`
+            )}" placeholder="${
+              entry.provider === "ollama"
+                ? "http://localhost:11434"
+                : "https://.../openai/v1/responses or .../v1"
+            }">`
           : ""
       }
     `;
@@ -415,7 +486,7 @@ function renderPoolRows() {
   });
 }
 
-function updateProviderUI() {
+function updateProviderUI(syncDefault = true) {
   const pid = els.aiProvider.value;
   const info = state.providers.find((p) => p.id === pid);
   if (info) {
@@ -447,13 +518,21 @@ function updateProviderUI() {
 
   const showBaseUrl = !isPool && (pid === "ollama" || pid === "custom");
   els.baseUrlGroup.classList.toggle("hidden", !showBaseUrl);
-  if (pid === "ollama" && !els.aiBaseUrl.value) {
-    els.aiBaseUrl.value = "http://localhost:11434";
+  if (pid === "ollama") {
+    els.aiBaseUrl.placeholder = "http://localhost:11434";
+    if (!els.aiBaseUrl.value) {
+      els.aiBaseUrl.value = "http://localhost:11434";
+    }
+  } else if (pid === "custom") {
+    els.aiBaseUrl.placeholder = "https://.../openai/v1/responses or .../v1";
+    if (els.aiBaseUrl.value.trim() === "http://localhost:11434") {
+      els.aiBaseUrl.value = "";
+    }
   }
 
   const hideKey = isPool || pid === "devtoolbox" || pid === "ollama" || pid === "auto";
   els.apiKeyGroup.classList.toggle("hidden", hideKey);
-  saveLocalSettings();
+  saveLocalSettings(syncDefault);
 }
 
 async function initBackend() {
@@ -477,8 +556,9 @@ async function initBackend() {
       .join("");
 
     loadLocalSettings();
-    updateProviderUI();
+    updateProviderUI(false);
     await verifyCurrentKey(true);
+    updateDocumentTitle();
     setHealth(true, health.vercel ? `Ready · ${health.storage}` : state.ollamaModels.length ? "Ready · Ollama" : "Ready");
   } catch {
     setHealth(false, "Offline");
@@ -492,6 +572,7 @@ function setOverride(url, key, val) {
   } else {
     state.overridesByUrl[url][key] = val;
   }
+  saveLocalSettings(false);
 }
 
 function renderOverrideInput(url, field) {
@@ -702,6 +783,9 @@ function appendLog(level, message) {
   const ts = new Date().toLocaleTimeString();
   line.textContent = `[${ts}] ${message}`;
   els.liveLog.appendChild(line);
+  while (els.liveLog.children.length > 300) {
+    els.liveLog.removeChild(els.liveLog.firstElementChild);
+  }
   els.liveLog.scrollTop = els.liveLog.scrollHeight;
 }
 
@@ -747,6 +831,10 @@ function appendRunRecord(rec) {
     ${rows ? `<table class="kv-table"><tbody>${rows}</tbody></table>` : ""}
   `;
   els.runRecords.prepend(card);
+  // Cap rendered DOM cards for 500-2000 run jobs while keeping every record in state.runRecords for JSON/CSV export.
+  while (els.runRecords.children.length > 120) {
+    els.runRecords.removeChild(els.runRecords.lastElementChild);
+  }
 }
 
 function setRunningState(running) {
@@ -804,7 +892,28 @@ els.toggleKeyReqBtn.addEventListener("click", () => {
   els.requestKeyDrawer.classList.toggle("hidden");
 });
 
+if (els.clearTabKeysBtn) {
+  els.clearTabKeysBtn.addEventListener("click", () => {
+    if (state.running) {
+      alert("Stop the active job in this tab before clearing its keys.");
+      return;
+    }
+    els.accessKeyInput.value = "";
+    state.accessKey = "";
+    els.aiApiKey.value = "";
+    state.apiPool = state.apiPool.map((entry) => ({ ...entry, api_key: "" }));
+    renderPoolRows();
+    saveLocalSettings(false);
+    updateKeyUI(null, "Tab keys cleared. Enter or generate a key for this tab only.");
+    els.accessKeyInput.focus();
+  });
+}
+
 els.verifyKeyBtn.addEventListener("click", () => verifyCurrentKey(false));
+els.accessKeyInput.addEventListener("input", () => {
+  state.accessKey = els.accessKeyInput.value.trim();
+  saveLocalSettings(true);
+});
 els.accessKeyInput.addEventListener("change", () => verifyCurrentKey(false));
 
 els.requestKeyBtn.addEventListener("click", async () => {
@@ -871,12 +980,17 @@ els.addPoolApiBtn.addEventListener("click", () => {
 });
 
 [els.aiModel, els.aiBaseUrl, els.aiApiKey, els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle].forEach(
-  (el) => el.addEventListener("change", saveLocalSettings)
+  (el) => el.addEventListener("change", () => saveLocalSettings(true))
+);
+
+[els.formUrls, els.runsPerForm, els.delaySeconds, els.jitterSeconds, els.dryRunToggle, els.userInput].forEach(
+  (el) => el.addEventListener("change", () => saveLocalSettings(false))
 );
 
 document.querySelectorAll(".text-chip[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
     els.userInput.value = PRESETS[btn.dataset.preset] || "";
+    saveLocalSettings(false);
   });
 });
 
@@ -939,6 +1053,7 @@ els.inspectBtn.addEventListener("click", async () => {
     if (data.key) updateKeyUI(data.key);
     state.inspectedForms = data.forms || [];
     renderInspector(state.inspectedForms);
+    updateDocumentTitle();
   } catch (err) {
     alert(`Error inspecting forms: ${err}`);
   } finally {
@@ -993,13 +1108,14 @@ els.startBtn.addEventListener("click", async () => {
     return;
   }
 
-  const runsPerForm = Math.max(1, Math.min(500, Number(els.runsPerForm.value || 1)));
+  const runsPerForm = Math.max(1, Math.min(2000, Number(els.runsPerForm.value || 1)));
   const concurrency = Math.max(1, Math.min(8, Number(els.concurrency.value || 1)));
   const delaySec = Math.max(0, Number(els.delaySeconds.value || 0));
   const jitterSec = Math.max(0, Number(els.jitterSeconds.value || 0));
   const dryRun = els.dryRunToggle.checked;
   const aiPayload = getAiPayload();
   const totalTarget = urls.length * runsPerForm;
+  saveLocalSettings(false);
 
   state.stopRequested = false;
   state.abortControllers = [];
@@ -1027,6 +1143,7 @@ els.startBtn.addEventListener("click", async () => {
     els.jobProgressText.textContent = `${completed} / ${totalTarget}`;
     els.jobSuccessCount.textContent = String(succeeded);
     els.jobFailCount.textContent = String(failed);
+    updateDocumentTitle(`${completed}/${totalTarget}`);
     if (state.runRecords.length > 0) {
       els.exportJsonBtn.disabled = false;
       els.exportCsvBtn.disabled = false;

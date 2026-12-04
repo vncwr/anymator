@@ -644,7 +644,7 @@ def api_start_job() -> tuple[Response, int] | Response:
     if not urls:
         return jsonify({"ok": False, "error": "Provide at least one Form URL."}), 400
 
-    runs_per_form = max(1, min(500, int(body.get("runs_per_form") or 1)))
+    runs_per_form = max(1, min(2000, int(body.get("runs_per_form") or 1)))
     dry_run = bool(body.get("dry_run", False))
     total_requested = 0 if dry_run else (len(urls) * runs_per_form)
 

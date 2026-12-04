@@ -13,6 +13,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -104,7 +105,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "name": "Custom OpenAI-Compatible",
         "requires_key": False,
         "default_model": "gpt-4o-mini",
-        "description": "Any OpenAI-compatible /v1/chat/completions endpoint.",
+        "description": "Any OpenAI /v1/chat/completions or /v1/responses endpoint (including Azure AI Foundry).",
     },
 ]
 
@@ -563,9 +564,9 @@ def _format_gmail_handle(first: str, last: str, seq: int, suffix_num: int | None
     return f"{local}@gmail.com"
 
 
-def _preview_identity_hint(run_index: int) -> tuple[str, str, str]:
-    """Return a deterministic distinct (first, last, gmail) suggestion without mutating live tracking state."""
-    idx = max(0, run_index - 1)
+def _preview_identity_hint(run_index: int, salt: int = 0) -> tuple[str, str, str]:
+    """Return a salted distinct (first, last, gmail) suggestion without mutating live tracking state."""
+    idx = max(0, run_index - 1) + abs(salt)
     first = _FIRST_NAMES[(idx * 17 + 7) % len(_FIRST_NAMES)]
     last = _LAST_NAMES[(idx * 23 + 11) % len(_LAST_NAMES)]
     return first, last, _format_gmail_handle(first, last, idx + 1)
@@ -828,8 +829,9 @@ def build_generation_prompts(
         "Output ONLY valid raw JSON (never Python/JS code or markdown)."
     )
 
-    sample_first, sample_last, sample_gmail = _preview_identity_hint(start_run_index)
-    sample_prog, sample_dept = _pick_coherent_nemsu_academic_pair(start_run_index - 1)
+    sample_salt = _IDENTITY_SALT + random.randint(0, 97)
+    sample_first, sample_last, sample_gmail = _preview_identity_hint(start_run_index, salt=sample_salt)
+    sample_prog, sample_dept = _pick_coherent_nemsu_academic_pair(start_run_index - 1 + sample_salt)
     sample_obj = {}
     for idx, spec in enumerate(compact_fields[:4]):
         fld = target_fields[idx]
@@ -880,7 +882,7 @@ def build_generation_prompts(
         hints = [
             f"#{start_run_index + i}: {fn} {ln} <{em}>"
             for i in range(count)
-            for (fn, ln, em) in [_preview_identity_hint(start_run_index + i)]
+            for (fn, ln, em) in [_preview_identity_hint(start_run_index + i, salt=sample_salt)]
         ]
         identity_hints = "Suggested distinct identities (use @gmail.com, avoid repeating first or last names): " + "; ".join(hints)
 
@@ -1140,6 +1142,73 @@ def _sleep_cooperative(seconds: float, stop_check: Callable[[], bool] | None = N
         time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
 
+def _resolve_openai_endpoint(base_url: str) -> tuple[str, bool, str]:
+    """Resolve base, `/chat/completions`, or `/responses` URL cleanly with query params preserved."""
+    raw = base_url.strip()
+    split = urlsplit(raw)
+    if not split.scheme and not split.netloc:
+        raw = "https://" + raw.lstrip("/")
+        split = urlsplit(raw)
+    path = split.path.rstrip("/")
+    host = (split.hostname or "").lower()
+    if path.endswith("/responses"):
+        return urlunsplit((split.scheme, split.netloc, path, split.query, "")), True, host
+    if path.endswith("/chat/completions"):
+        return urlunsplit((split.scheme, split.netloc, path, split.query, "")), False, host
+    return urlunsplit((split.scheme, split.netloc, f"{path}/chat/completions", split.query, "")), False, host
+
+
+def _is_azure_host(host: str) -> bool:
+    return host.endswith(".azure.com") or host.endswith(".azure-api.net") or host.endswith(".microsoft.com")
+
+
+def _extract_openai_response_text(
+    data: dict[str, Any], is_responses_api: bool, fallback_model: str
+) -> tuple[str, str]:
+    used_model = str(data.get("model") or fallback_model)
+    if not is_responses_api:
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices:
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                return content, used_model
+            if isinstance(content, list):
+                parts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("text")]
+                if parts:
+                    return "\n".join(parts), used_model
+
+    top_text = data.get("output_text")
+    if isinstance(top_text, str) and top_text.strip():
+        return top_text, used_model
+
+    output_items = data.get("output")
+    if isinstance(output_items, list):
+        texts: list[str] = []
+        for item in output_items:
+            if not isinstance(item, dict):
+                continue
+            content_list = item.get("content")
+            if isinstance(content_list, list):
+                for part in content_list:
+                    if isinstance(part, dict) and part.get("type") in ("output_text", "text", None):
+                        t = part.get("text")
+                        if isinstance(t, str) and t:
+                            texts.append(t)
+            elif isinstance(item.get("text"), str) and item["text"]:
+                texts.append(item["text"])
+        if texts:
+            return "\n".join(texts), used_model
+
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        msg = choices[0].get("message") or {}
+        if isinstance(msg.get("content"), str) and msg["content"].strip():
+            return msg["content"], used_model
+
+    raise AIProviderError(f"OpenAI-compatible endpoint returned empty/unrecognized JSON: {str(data)[:220]}")
+
+
 def _call_openai_compatible(
     base_url: str,
     system_msg: str,
@@ -1148,24 +1217,67 @@ def _call_openai_compatible(
     api_key: str,
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[str, str]:
-    endpoint = base_url.rstrip("/")
-    if not endpoint.endswith("/chat/completions"):
-        endpoint += "/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if api_key.strip():
-        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    endpoint, is_responses_api, host = _resolve_openai_endpoint(base_url)
+    base_headers = {"Content-Type": "application/json"}
     if extra_headers:
-        headers.update(extra_headers)
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_msg},
-            {"role": "user", "content": user_msg},
-        ],
-        "temperature": 0.85,
-    }
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(endpoint, headers=headers, json=payload)
+        base_headers.update(extra_headers)
+
+    key = api_key.strip()
+    is_azure = _is_azure_host(host)
+    looks_jwt = key.startswith("eyJ") and key.count(".") >= 2
+    if key:
+        if is_azure and not looks_jwt:
+            auth_mode = ("api-key", {"api-key": key})
+            alt_auth = {"Authorization": f"Bearer {key}"}
+        else:
+            auth_mode = ("bearer", {"Authorization": f"Bearer {key}"})
+            alt_auth = {"api-key": key} if is_azure else None
+    else:
+        auth_mode = ("none", {})
+        alt_auth = None
+
+    if is_responses_api:
+        payload: dict[str, Any] = {
+            "model": model,
+            "instructions": system_msg,
+            "input": user_msg,
+        }
+    else:
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+    if not re.match(r"^(?:o[1-9]|gpt-5)", model.strip().lower()):
+        payload["temperature"] = 0.85
+
+    cur_auth = auth_mode[1]
+    switched_auth = False
+    stripped_temp = False
+
+    for _ in range(3):
+        headers = {**base_headers, **cur_auth}
+        try:
+            with httpx.Client(timeout=45.0) as client:
+                resp = client.post(endpoint, headers=headers, json=payload)
+        except httpx.HTTPError as exc:
+            raise AIProviderError(f"Provider network/timeout error: {exc}", retry_after=2.0) from exc
+
+        if resp.status_code == 401 and alt_auth and not switched_auth:
+            cur_auth = alt_auth
+            switched_auth = True
+            continue
+        if (
+            resp.status_code == 400
+            and "temperature" in payload
+            and not stripped_temp
+            and "temperature" in resp.text.lower()
+        ):
+            payload.pop("temperature", None)
+            stripped_temp = True
+            continue
         if resp.status_code in (402, 429):
             wait_s = _parse_retry_after(resp, resp.text, default_wait=12.0)
             raise AIProviderError(
@@ -1176,7 +1288,9 @@ def _call_openai_compatible(
         if resp.status_code >= 400:
             raise AIProviderError(f"HTTP {resp.status_code}: {resp.text[:240]}")
         data = resp.json()
-        return data["choices"][0]["message"]["content"], model
+        return _extract_openai_response_text(data, is_responses_api=is_responses_api, fallback_model=model)
+
+    raise AIProviderError("OpenAI-compatible endpoint failed after auth/parameter fallback.")
 
 
 def _call_gemini(system_msg: str, user_msg: str, model: str, api_key: str) -> tuple[str, str]:
@@ -1192,24 +1306,27 @@ def _call_gemini(system_msg: str, user_msg: str, model: str, api_key: str) -> tu
             "responseMimeType": "application/json",
         },
     }
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(url, params={"key": api_key.strip()}, json=payload)
-        if resp.status_code == 429:
-            wait_s = _parse_retry_after(resp, resp.text, default_wait=15.0)
-            raise AIProviderError(
-                f"Gemini free-tier rate limit: {resp.text[:200]}",
-                retry_after=wait_s,
-                rate_limited=True,
-            )
-        if resp.status_code >= 400:
-            raise AIProviderError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
-        data = resp.json()
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise AIProviderError(f"Gemini returned no candidates: {data}")
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in parts)
-        return text, chosen_model
+    try:
+        with httpx.Client(timeout=45.0) as client:
+            resp = client.post(url, params={"key": api_key.strip()}, json=payload)
+    except httpx.HTTPError as exc:
+        raise AIProviderError(f"Gemini network/timeout error: {exc}", retry_after=2.0) from exc
+    if resp.status_code == 429:
+        wait_s = _parse_retry_after(resp, resp.text, default_wait=15.0)
+        raise AIProviderError(
+            f"Gemini free-tier rate limit: {resp.text[:200]}",
+            retry_after=wait_s,
+            rate_limited=True,
+        )
+    if resp.status_code >= 400:
+        raise AIProviderError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise AIProviderError(f"Gemini returned no candidates: {data}")
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text = "".join(p.get("text", "") for p in parts)
+    return text, chosen_model
 
 
 def list_ollama_models(base_url: str = "http://localhost:11434") -> list[str]:
@@ -1414,9 +1531,10 @@ def _generate_devtoolbox_sliced(
         max_budget_seconds = 36.0
     deadline = (time.monotonic() + max_budget_seconds) if max_budget_seconds else None
 
+    slice_size = _DEVTOOLBOX_SLICE_SIZE if count <= 1 else max(5, 10 // count)
     slices = [
-        fields_subset[start : start + _DEVTOOLBOX_SLICE_SIZE]
-        for start in range(0, len(fields_subset), _DEVTOOLBOX_SLICE_SIZE)
+        fields_subset[start : start + slice_size]
+        for start in range(0, len(fields_subset), slice_size)
     ]
 
     def _run_slice(slice_fields: list[FormField]) -> tuple[list[dict[str, Any]], str]:
@@ -1827,8 +1945,9 @@ def generate_answer_batch(
             status_cb=status_cb,
             stop_check=stop_check,
         )
+        fallback_seed = start_run_index + random.randint(0, 999)
         _enforce_gmail_and_unique_identities(schema, res.answers_list, overrides=overrides)
-        _apply_nemsu_academic_fallbacks(schema, res.answers_list, overrides=overrides, start_run_index=start_run_index)
+        _apply_nemsu_academic_fallbacks(schema, res.answers_list, overrides=overrides, start_run_index=fallback_seed)
         return res
     except AIProviderError as first_err:
         notes.append(str(first_err))
@@ -1857,8 +1976,9 @@ def generate_answer_batch(
                     last_prov, last_model = sub_res.provider_used, sub_res.model_used
                     for i in range(count):
                         merged_runs[i].update(sub_res.answers_list[i])
+                fallback_seed = start_run_index + random.randint(0, 999)
                 _enforce_gmail_and_unique_identities(schema, merged_runs, overrides=overrides)
-                _apply_nemsu_academic_fallbacks(schema, merged_runs, overrides=overrides, start_run_index=start_run_index)
+                _apply_nemsu_academic_fallbacks(schema, merged_runs, overrides=overrides, start_run_index=fallback_seed)
                 return AIGenerationResult(
                     answers_list=merged_runs,
                     provider_used=last_prov,
@@ -1872,7 +1992,7 @@ def generate_answer_batch(
         if config.allow_heuristic_fallback:
             notes.append("All AI providers failed/rate-limited; used explicit offline heuristic fallback.")
             return AIGenerationResult(
-                answers_list=heuristic_fallback_answers(schema, count, start_run_index),
+                answers_list=heuristic_fallback_answers(schema, count, start_run_index + random.randint(0, 999)),
                 provider_used="heuristic_fallback",
                 model_used="local_rules",
                 is_ai=False,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
@@ -216,56 +217,65 @@ def _submit_custom_nextjs_survey(
         "Origin": origin,
         "Referer": schema.view_url,
     }
-    try:
-        with httpx.Client(follow_redirects=True, timeout=timeout) as client:
-            resp = client.post(schema.post_url, content=body_bytes, headers=headers)
-        if resp.headers.get("x-nextjs-action-not-found") == "1":
+    last_result: SubmissionResult | None = None
+    for attempt in range(2):
+        try:
+            with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+                resp = client.post(schema.post_url, content=body_bytes, headers=headers)
+            if resp.headers.get("x-nextjs-action-not-found") == "1":
+                return SubmissionResult(
+                    ok=False,
+                    status_code=resp.status_code,
+                    message="Next.js Server Action ID expired or changed; re-inspect the form URL.",
+                    errors=["x-nextjs-action-not-found: 1"],
+                    final_url=str(resp.url),
+                )
+            if resp.status_code in (429, 502, 503, 504) and attempt == 0:
+                time.sleep(1.2)
+                continue
+            if resp.status_code >= 400:
+                return SubmissionResult(
+                    ok=False,
+                    status_code=resp.status_code,
+                    message=f"Custom Next.js survey returned HTTP {resp.status_code}.",
+                    errors=[resp.text[:240]],
+                    final_url=str(resp.url),
+                )
+            parsed = parse_nextjs_flight_action_result(resp.text)
+            if parsed and parsed.get("ok") is True:
+                return SubmissionResult(
+                    ok=True,
+                    status_code=resp.status_code,
+                    message="Confirmed: Next.js submitSurvey returned ok=true.",
+                    final_url=str(resp.url),
+                )
+            if parsed and parsed.get("ok") is False:
+                err = str(parsed.get("error") or "Server action rejected submission.")
+                return SubmissionResult(
+                    ok=False,
+                    status_code=resp.status_code,
+                    message=err,
+                    errors=[err],
+                    final_url=str(resp.url),
+                )
             return SubmissionResult(
                 ok=False,
                 status_code=resp.status_code,
-                message="Next.js Server Action ID expired or changed; re-inspect the form URL.",
-                errors=["x-nextjs-action-not-found: 1"],
-                final_url=str(resp.url),
-            )
-        if resp.status_code >= 400:
-            return SubmissionResult(
-                ok=False,
-                status_code=resp.status_code,
-                message=f"Custom Next.js survey returned HTTP {resp.status_code}.",
+                message="Unrecognized Next.js Server Action Flight response.",
                 errors=[resp.text[:240]],
                 final_url=str(resp.url),
             )
-        parsed = parse_nextjs_flight_action_result(resp.text)
-        if parsed and parsed.get("ok") is True:
-            return SubmissionResult(
-                ok=True,
-                status_code=resp.status_code,
-                message="Confirmed: Next.js submitSurvey returned ok=true.",
-                final_url=str(resp.url),
-            )
-        if parsed and parsed.get("ok") is False:
-            err = str(parsed.get("error") or "Server action rejected submission.")
-            return SubmissionResult(
+        except httpx.HTTPError as exc:
+            last_result = SubmissionResult(
                 ok=False,
-                status_code=resp.status_code,
-                message=err,
-                errors=[err],
-                final_url=str(resp.url),
+                status_code=0,
+                message=f"Network error during custom survey submission: {exc}",
+                errors=[str(exc)],
             )
-        return SubmissionResult(
-            ok=False,
-            status_code=resp.status_code,
-            message="Unrecognized Next.js Server Action Flight response.",
-            errors=[resp.text[:240]],
-            final_url=str(resp.url),
-        )
-    except httpx.HTTPError as exc:
-        return SubmissionResult(
-            ok=False,
-            status_code=0,
-            message=f"Network error during custom survey submission: {exc}",
-            errors=[str(exc)],
-        )
+            if attempt == 0:
+                time.sleep(1.2)
+    assert last_result is not None
+    return last_result
 
 
 def submit_form_payload(
@@ -281,50 +291,59 @@ def submit_form_payload(
     headers["Referer"] = schema.view_url
     headers["Origin"] = "https://docs.google.com"
 
-    try:
-        with httpx.Client(headers=headers, follow_redirects=True, timeout=timeout) as client:
-            payload = list(form_tuples)
-            if fresh_session:
-                view_resp = client.get(schema.view_url)
-                if "accounts.google.com" in str(view_resp.url).lower():
-                    return SubmissionResult(
-                        ok=False,
-                        status_code=view_resp.status_code,
-                        message="Redirected to Google Sign-In during session refresh.",
-                        blocked=True,
-                        final_url=str(view_resp.url),
+    last_result: SubmissionResult | None = None
+    for attempt in range(2):
+        try:
+            with httpx.Client(headers=headers, follow_redirects=True, timeout=timeout) as client:
+                payload = list(form_tuples)
+                if fresh_session:
+                    view_resp = client.get(schema.view_url)
+                    if "accounts.google.com" in str(view_resp.url).lower():
+                        return SubmissionResult(
+                            ok=False,
+                            status_code=view_resp.status_code,
+                            message="Redirected to Google Sign-In during session refresh.",
+                            blocked=True,
+                            final_url=str(view_resp.url),
+                        )
+                    hidden = _extract_hidden_inputs(view_resp.text)
+                    fresh_fbzx = hidden.get("fbzx")
+                    fresh_partial = hidden.get("partialResponse") or (
+                        f'[null,null,"{fresh_fbzx}"]' if fresh_fbzx else None
                     )
-                hidden = _extract_hidden_inputs(view_resp.text)
-                fresh_fbzx = hidden.get("fbzx")
-                fresh_partial = hidden.get("partialResponse") or (
-                    f'[null,null,"{fresh_fbzx}"]' if fresh_fbzx else None
-                )
-                if fresh_fbzx:
-                    payload = [
-                        (k, v)
-                        for (k, v) in payload
-                        if k not in ("fbzx", "partialResponse")
-                    ]
-                    payload.append(("fbzx", fresh_fbzx))
-                    if fresh_partial:
-                        payload.append(("partialResponse", fresh_partial))
+                    if fresh_fbzx:
+                        payload = [
+                            (k, v)
+                            for (k, v) in payload
+                            if k not in ("fbzx", "partialResponse")
+                        ]
+                        payload.append(("fbzx", fresh_fbzx))
+                        if fresh_partial:
+                            payload.append(("partialResponse", fresh_partial))
 
-            encoded_body = urlencode(payload).encode("utf-8")
-            post_headers = {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
-            post_resp = client.post(schema.post_url, content=encoded_body, headers=post_headers)
-            return verify_submission_response(
-                status_code=post_resp.status_code,
-                final_url=str(post_resp.url),
-                response_html=post_resp.text,
-                expected_confirmation=schema.confirmation_message,
+                encoded_body = urlencode(payload).encode("utf-8")
+                post_headers = {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+                post_resp = client.post(schema.post_url, content=encoded_body, headers=post_headers)
+                if post_resp.status_code in (429, 502, 503, 504) and attempt == 0:
+                    time.sleep(1.2)
+                    continue
+                return verify_submission_response(
+                    status_code=post_resp.status_code,
+                    final_url=str(post_resp.url),
+                    response_html=post_resp.text,
+                    expected_confirmation=schema.confirmation_message,
+                )
+        except httpx.HTTPError as exc:
+            last_result = SubmissionResult(
+                ok=False,
+                status_code=0,
+                message=f"Network error during submission: {exc}",
+                errors=[str(exc)],
             )
-    except httpx.HTTPError as exc:
-        return SubmissionResult(
-            ok=False,
-            status_code=0,
-            message=f"Network error during submission: {exc}",
-            errors=[str(exc)],
-        )
+            if attempt == 0:
+                time.sleep(1.2)
+    assert last_result is not None
+    return last_result
 
 
 def should_attempt_ai_repair(res: SubmissionResult) -> bool:

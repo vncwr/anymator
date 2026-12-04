@@ -68,7 +68,10 @@
           <div id="accessBox" class="auth-box">
             <div class="label-row">
               <label for="accessKeyInput">Access Key</label>
-              <button type="button" id="toggleKeyReqBtn" class="link-btn">Generate key</button>
+              <div class="preset-links">
+                <button type="button" id="clearTabKeysBtn" class="link-btn" title="Clear Access Key and AI API keys in this tab only">Clear tab</button>
+                <button type="button" id="toggleKeyReqBtn" class="link-btn">Generate key</button>
+              </div>
             </div>
             <div class="auth-inline">
               <input id="accessKeyInput" type="password" placeholder="gf_live_...">
@@ -101,7 +104,7 @@
           <div class="row-inline">
             <div class="field compact">
               <label for="runsPerForm">Runs (N)</label>
-              <input id="runsPerForm" type="number" min="1" max="500" value="5">
+              <input id="runsPerForm" type="number" min="1" max="2000" value="5">
             </div>
             <div class="field compact">
               <label for="concurrency">Workers</label>
