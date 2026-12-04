@@ -471,6 +471,153 @@ class TestAIEngineHelpers(unittest.TestCase):
             self.assertEqual([r["run_index"] for r in summary["records"]], [1, 2, 3, 4, 5, 6])
             self.assertGreaterEqual(len(seen_threads), 2)
 
+    def test_gmail_and_unique_non_similar_identities(self) -> None:
+        from gform.ai_engine import _reset_identity_history, heuristic_fallback_answers
+
+        _reset_identity_history()
+        self.addCleanup(_reset_identity_history)
+
+        data = [
+            None,
+            [
+                None,
+                [
+                    [1, "Full Name", None, 0, [[101, None, 1]]],
+                    [2, "Email Address", None, 0, [[102, None, 1]], None, None, None, None, None, None],
+                ],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "Identity Test",
+                None,
+                [None, None, None, 2, None, None, 3],
+            ],
+        ]
+        schema = parse_form_html("https://docs.google.com/forms/d/e/id/viewform", "https://docs.google.com/forms/d/e/id/viewform", _wrap_fb_html(data))
+
+        # 1. Mock AI returning repeated/similar cliché names and @example.com / @yahoo.com emails across 2 sequential runs
+        mock_outputs = [
+            '{"f0": "respondent@example.com", "f1": "Maria Santos"}',
+            '{"f0": "mika.santos@yahoo.com", "f1": "Mika Santos"}',
+            '{"f0": "mika.santos@gmail.com", "f1": "Carlos Alvarez"}',
+            '{"f0": "carlos.alvarez@outlook.com", "f1": "Diana Alvarez"}',
+        ]
+        call_idx = 0
+
+        def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            nonlocal call_idx
+            out = mock_outputs[call_idx % len(mock_outputs)]
+            call_idx += 1
+            return out, "groq", "llama-3.1-8b-instant"
+
+        seen_emails: list[str] = []
+        seen_names: list[str] = []
+        seen_firsts: set[str] = set()
+        seen_lasts: set[str] = set()
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke):
+            for run_no in range(1, 5):
+                res = generate_answer_batch(
+                    schema,
+                    "Students",
+                    1,
+                    AIConfig(provider="groq", api_key="k1"),
+                    start_run_index=run_no,
+                )
+                row = res.answers_list[0]
+                email = row["emailAddress"]
+                name = row["entry.101"]
+                seen_emails.append(email)
+                seen_names.append(name)
+                parts = name.lower().split()
+                seen_firsts.add(parts[0])
+                seen_lasts.add(parts[-1])
+                self.assertTrue(email.endswith("@gmail.com"), f"Expected @gmail.com, got {email}")
+                self.assertNotIn("maria", name.lower())
+                self.assertNotIn("mika", name.lower())
+                self.assertNotIn("santos", name.lower())
+
+        # All 4 runs must have strictly distinct names, first names, surnames, and @gmail.com addresses
+        self.assertEqual(len(set(seen_emails)), 4)
+        self.assertEqual(len(set(seen_names)), 4)
+        self.assertEqual(len(seen_firsts), 4)
+        self.assertEqual(len(seen_lasts), 4)
+
+        # 2. Heuristic fallback over 15 runs -> all @gmail.com and zero duplicate/similar surnames
+        fb_rows = heuristic_fallback_answers(schema, 15, start_index=10)
+        fb_emails = [r["emailAddress"] for r in fb_rows]
+        fb_names = [r["entry.101"] for r in fb_rows]
+        self.assertTrue(all(e.endswith("@gmail.com") for e in fb_emails))
+        self.assertEqual(len(set(fb_emails)), 15)
+        self.assertEqual(len({n.split()[-1].lower() for n in fb_names}), 15)
+
+        # 3. Pinned overrides must NEVER be overwritten
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke):
+            pinned = generate_answer_batch(
+                schema,
+                "Students",
+                1,
+                AIConfig(provider="groq", api_key="k1"),
+                overrides={"emailAddress": "custom@school.edu.ph", "entry.101": "Custom Pin", "entry.102": "custom@school.edu.ph"},
+            )
+            self.assertEqual(pinned.answers_list[0], {})
+
+    def test_nemsu_cantilan_department_and_program_fallback(self) -> None:
+        from gform.ai_engine import heuristic_fallback_answers
+        from gform.validator import NEMSU_CANTILAN_DEPARTMENTS, NEMSU_CANTILAN_PROGRAMS
+
+        # Form with free-text Department & Program/Course (no lists), plus Dropdown Course WITH its own list
+        raw_items = [
+            [1, "Department", None, 0, [[201, None, 1]]],
+            [2, "Program / Course", None, 0, [[202, None, 1]]],
+            [3, "Preferred Track (List)", None, 3, [[203, [["Track Alpha", None, None, None, 0], ["Track Beta", None, None, None, 0]], 1]]],
+            [4, "Department Choice List", None, 2, [[204, [["Custom Dept A", None, None, None, 0], ["Custom Dept B", None, None, None, 0]], 1]]],
+        ]
+        data = [None, [None, raw_items, None, None, None, None, None, None, "NEMSU Academic Test"]]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/nemsu/viewform",
+            "https://docs.google.com/forms/d/e/nemsu/viewform",
+            _wrap_fb_html(data),
+        )
+
+        # 1. AI returning placeholder/blank for free-text department/program falls back to NEMSU-Cantilan lists,
+        # while Dropdown/Choice fields strictly keep the form's own list.
+        def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            self.assertIn("Department of Computer Studies (DCS)", usr_m)
+            self.assertIn("BIndTech", usr_m)
+            return '{"f0": "N/A", "f1": "", "f2": "Track Beta", "f3": "Custom Dept B"}', "groq", "llama-3.1-8b-instant"
+
+        with patch("gform.ai_engine._invoke_single_provider", side_effect=fake_invoke):
+            res = generate_answer_batch(schema, "Students", 1, AIConfig(provider="groq", api_key="k1"), start_run_index=2)
+        ans = res.answers_list[0]
+        self.assertIn(ans["entry.201"], NEMSU_CANTILAN_DEPARTMENTS)
+        self.assertIn(ans["entry.202"], NEMSU_CANTILAN_PROGRAMS)
+        tuples, readable, _ = build_submission_payload(schema, ans)
+        kv = dict(tuples)
+        self.assertIn(kv["entry.201"], NEMSU_CANTILAN_DEPARTMENTS)
+        self.assertIn(kv["entry.202"], NEMSU_CANTILAN_PROGRAMS)
+        self.assertEqual(kv["entry.203"], "Track Beta")
+        self.assertEqual(kv["entry.204"], "Custom Dept B")
+
+        # 2. Direct validator normalization fills empty/placeholder free-text values only when no options list exists
+        tuples_norm, _, _ = build_submission_payload(
+            schema,
+            {"entry.201": "N/A", "entry.202": "", "entry.203": "Track Alpha", "entry.204": "Custom Dept A"},
+        )
+        kv_norm = dict(tuples_norm)
+        self.assertIn(kv_norm["entry.201"], NEMSU_CANTILAN_DEPARTMENTS)
+        self.assertIn(kv_norm["entry.202"], NEMSU_CANTILAN_PROGRAMS)
+        self.assertEqual(kv_norm["entry.203"], "Track Alpha")
+        self.assertEqual(kv_norm["entry.204"], "Custom Dept A")
+
+        # 3. Heuristic fallback picks NEMSU-Cantilan departments & programs cleanly for non-list fields
+        fb_rows = heuristic_fallback_answers(schema, 12, start_index=1)
+        self.assertEqual(len({r["entry.202"] for r in fb_rows}), len(NEMSU_CANTILAN_PROGRAMS))
+        self.assertTrue(all(r["entry.201"] in NEMSU_CANTILAN_DEPARTMENTS for r in fb_rows))
+        self.assertTrue(all(r["entry.204"] in ("Custom Dept A", "Custom Dept B") for r in fb_rows))
+
 
 class TestWebAPIAndLiveForms(unittest.TestCase):
     def test_flask_api_dry_run_job_and_export(self) -> None:

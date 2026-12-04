@@ -44,6 +44,7 @@ _PROGRAM_ABBREVIATIONS: list[tuple[str, str]] = [
     ("information technology", "BSIT"),
     ("information systems", "BSIS"),
     ("computer engineering", "BSCpE"),
+    ("industrial technology", "BIndTech"),
     ("electronics engineering", "BSECE"),
     ("electrical engineering", "BSEE"),
     ("civil engineering", "BSCE"),
@@ -55,6 +56,10 @@ _PROGRAM_ABBREVIATIONS: list[tuple[str, str]] = [
     ("accountancy", "BSA"),
     ("hospitality management", "BSHM"),
     ("tourism management", "BSTM"),
+    ("technical-vocational teacher education", "BTVTEd"),
+    ("technical vocational teacher education", "BTVTEd"),
+    ("technology and livelihood education", "BTLEd"),
+    ("teaching technology education", "MTTE"),
     ("secondary education", "BSEd"),
     ("elementary education", "BEEd"),
     ("criminology", "BSCrim"),
@@ -62,6 +67,75 @@ _PROGRAM_ABBREVIATIONS: list[tuple[str, str]] = [
     ("nursing", "BSN"),
     ("architecture", "BSArch"),
 ]
+
+# Verified against official nemsu.edu.ph Cantilan Campus academic units & offerings.
+# Used only as fallback when a form asks for department or program/course without a selectable option list.
+NEMSU_CANTILAN_DEPARTMENTS: tuple[str, ...] = (
+    "Department of Computer Studies (DCS)",
+    "Department of Industrial Technology (DIT)",
+    "Department of Teacher Education (DTE)",
+    "Department of Business Management (DBM)",
+    "Department of Criminal Justice Education (DCJE)",
+)
+
+NEMSU_CANTILAN_PROGRAMS: tuple[str, ...] = (
+    "BSCS",
+    "BSIT",
+    "BSCpE",
+    "BIndTech",
+    "BSEd",
+    "BTLEd",
+    "BTVTEd",
+    "BSBA",
+    "BSHM",
+    "BSTM",
+    "BSCrim",
+)
+
+_PLACEHOLDER_TEXT_VALUES: frozenset[str] = frozenset(
+    {"", "n/a", "na", "none", "null", "unknown", "realistic value", "sample", "placeholder", "-"}
+)
+
+
+def is_program_field(field: FormField) -> bool:
+    """True when a free-text field (no option list) asks for a program, course, degree, or major."""
+    if field.options or field.raw_type not in (RawItemType.SHORT_ANSWER, RawItemType.PARAGRAPH):
+        return False
+    if field.key == "program":
+        return True
+    tl = field.display_title.lower()
+    return bool(re.search(r"\b(?:program|course|degree|major|strand)\b", tl))
+
+
+def is_department_field(field: FormField) -> bool:
+    """True when a free-text field (no option list) asks for a department or college unit."""
+    if field.options or field.raw_type not in (RawItemType.SHORT_ANSWER, RawItemType.PARAGRAPH):
+        return False
+    if is_program_field(field):
+        return False
+    if field.key in ("department", "college"):
+        return True
+    tl = field.display_title.lower()
+    return bool(re.search(r"\b(?:department|dept|college|academic\s+unit|faculty|institute)\b", tl))
+
+
+def fallback_academic_value(field: FormField, seed: int | None = None) -> str | None:
+    """Pick a hardcoded NEMSU-Cantilan department or program fallback only when the field has no option list."""
+    if field.options:
+        return None
+    if is_program_field(field):
+        return (
+            NEMSU_CANTILAN_PROGRAMS[abs(seed) % len(NEMSU_CANTILAN_PROGRAMS)]
+            if seed is not None
+            else random.choice(NEMSU_CANTILAN_PROGRAMS)
+        )
+    if is_department_field(field):
+        return (
+            NEMSU_CANTILAN_DEPARTMENTS[abs(seed) % len(NEMSU_CANTILAN_DEPARTMENTS)]
+            if seed is not None
+            else random.choice(NEMSU_CANTILAN_DEPARTMENTS)
+        )
+    return None
 
 
 def abbreviate_program_name(raw: str) -> str:
@@ -124,7 +198,7 @@ def _repair_text_for_rule(value: str, rule: ValidationRule | None, field: FormFi
         if sub in (1, 102):  # Email
             if "@" not in text or "." not in text.split("@")[-1]:
                 slug = re.sub(r"[^a-z0-9]+", ".", text.lower()).strip(".") or "respondent"
-                return f"{slug[:24]}@example.com"
+                return f"{slug[:24]}@gmail.com"
         elif sub in (2, 103):  # URL
             if not re.match(r"^https?://[^\s]+\.[^\s]+", text, re.IGNORECASE):
                 return "https://example.com"
@@ -302,12 +376,17 @@ def normalize_field_value(field: FormField, raw_value: Any) -> Any:
 
     # Free-text: Short Answer, Paragraph, Email
     text_val = str(raw_value[0] if isinstance(raw_value, list) and raw_value else raw_value).strip()
-    if not text_val and field.required:
-        text_val = "respondent@example.com" if field.key == "emailAddress" else "N/A"
+    is_placeholder = text_val.lower() in _PLACEHOLDER_TEXT_VALUES
+    if is_placeholder and (field.required or is_program_field(field) or is_department_field(field)):
+        academic_fb = fallback_academic_value(field)
+        if academic_fb is not None:
+            text_val = academic_fb
+        elif not text_val and field.required:
+            text_val = f"user.{random.randint(1000, 9999)}@gmail.com" if field.key == "emailAddress" else "N/A"
+    elif not text_val and field.required:
+        text_val = f"user.{random.randint(1000, 9999)}@gmail.com" if field.key == "emailAddress" else "N/A"
     repaired = _repair_text_for_rule(text_val, field.validation, field)
-    if field.raw_type == RawItemType.SHORT_ANSWER and any(
-        kw in field.title.lower() for kw in ("program", "course", "degree", "major")
-    ):
+    if is_program_field(field):
         return abbreviate_program_name(repaired)
     return repaired
 

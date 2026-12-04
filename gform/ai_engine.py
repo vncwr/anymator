@@ -8,12 +8,19 @@ import random
 import re
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import httpx
 
 from gform.schema import FormField, FormSchema, RawItemType
+from gform.validator import (
+    NEMSU_CANTILAN_DEPARTMENTS,
+    NEMSU_CANTILAN_PROGRAMS,
+    is_department_field,
+    is_program_field,
+)
 
 
 class AIProviderError(RuntimeError):
@@ -334,6 +341,320 @@ def _compact_fields_payload(
     return option_sets, compact_fields, alias_to_key
 
 
+_FIRST_NAMES: tuple[str, ...] = (
+    "Adrian", "Althea", "Angelo", "Bea", "Bianca", "Caleb", "Camille", "Cedric",
+    "Clarisse", "Danica", "Daryl", "Denise", "Diana", "Elaine", "Enzo", "Erica",
+    "Ethan", "Faith", "Francis", "Gabriel", "Giselle", "Hannah", "Hector", "Ivan",
+    "Jasmine", "Jericho", "Joshua", "Jude", "Katrina", "Kenji", "Kristine", "Lawrence",
+    "Lorraine", "Marco", "Megan", "Miguel", "Nadine", "Nathan", "Nicole", "Noel",
+    "Olivia", "Paolo", "Patricia", "Patrick", "Queenie", "Rachel", "Rafael", "Renz",
+    "Shaira", "Sofia", "Tessa", "Tristan", "Vanessa",
+)
+
+_LAST_NAMES: tuple[str, ...] = (
+    "Abad", "Agustin", "Alvarez", "Aquino", "Barrios", "Bautista", "Briones", "Castillo",
+    "Castro", "Cordero", "Corpuz", "David", "Dizon", "Domingo", "Enriquez", "Espinoza",
+    "Estrella", "Fajardo", "Fernandez", "Ferrer", "Flores", "Galvez", "Gomez", "Gonzales",
+    "Guevara", "Hernandez", "Hidalgo", "Ibarra", "Ignacio", "Ilagan", "Jacinto", "Javier",
+    "Jimenez", "Labrador", "Lacson", "Lim", "Lopez", "Lozano", "Magno", "Manalo",
+    "Mendoza", "Miranda", "Morales", "Navarro", "Nolasco", "Ocampo", "Ortega", "Padilla",
+    "Panganiban", "Pascual", "Peralta", "Quinto", "Quizon", "Ramos", "Rivera", "Robles",
+    "Salazar", "Sarmiento", "Soriano",
+)
+
+_CLICHE_IDENTITY_TOKENS: frozenset[str] = frozenset(
+    {
+        "maria", "mika", "juan", "alex", "sam", "john", "jane", "pedro", "jose",
+        "santos", "reyes", "cruz", "dela", "delacruz", "garcia", "doe", "smith",
+        "user", "student", "respondent", "sample", "test", "admin", "demo", "example",
+    }
+)
+
+_IDENTITY_LOCK = threading.Lock()
+_IDENTITY_SALT = random.SystemRandom().randint(0, len(_FIRST_NAMES) * len(_LAST_NAMES) - 1)
+_IDENTITY_SEQ = 0
+_RECENT_FIRSTS: deque[str] = deque(maxlen=45)
+_RECENT_LASTS: deque[str] = deque(maxlen=45)
+_RECENT_FULL_NAMES: deque[str] = deque(maxlen=1000)
+_RECENT_EMAILS: deque[str] = deque(maxlen=1000)
+
+
+def _reset_identity_history() -> None:
+    """Clear tracked recent identities (used by isolated unit tests)."""
+    global _IDENTITY_SEQ
+    with _IDENTITY_LOCK:
+        _RECENT_FIRSTS.clear()
+        _RECENT_LASTS.clear()
+        _RECENT_FULL_NAMES.clear()
+        _RECENT_EMAILS.clear()
+        _IDENTITY_SEQ = 0
+
+
+def _is_email_field(f: FormField) -> bool:
+    if f.key in ("emailAddress", "email"):
+        return True
+    if f.validation is not None and f.validation.rule_type == 2 and f.validation.subtype in (1, 102):
+        return True
+    return "email" in f.title.lower() and not f.options
+
+
+def _is_name_field(f: FormField) -> bool:
+    if f.options or _is_email_field(f):
+        return False
+    if f.key == "name":
+        return True
+    tl = f.title.lower()
+    if any(
+        skip in tl
+        for skip in (
+            "username",
+            "filename",
+            "hostname",
+            "company",
+            "organization",
+            "school",
+            "course",
+            "program",
+            "department",
+            "dept",
+            "college",
+            "faculty",
+            "institute",
+        )
+    ):
+        return False
+    return bool(re.search(r"\b(?:full\s*name|your\s*name|respondent\s*name|student\s*name|name)\b", tl))
+
+
+def _format_gmail_handle(first: str, last: str, seq: int, suffix_num: int | None = None) -> str:
+    fn = re.sub(r"[^a-z]", "", first.lower()) or "member"
+    ln = re.sub(r"[^a-z]", "", last.lower()) or "user"
+    tag = str(suffix_num if suffix_num is not None else (11 + ((seq * 13 + 5) % 88)))
+    mode = seq % 5
+    if mode == 0 and suffix_num is None:
+        local = f"{fn}.{ln}"
+    elif mode == 1:
+        local = f"{fn}.{ln}{tag}"
+    elif mode == 2:
+        local = f"{fn}{ln}{tag}"
+    elif mode == 3:
+        local = f"{fn[0]}{ln}{tag}"
+    else:
+        local = f"{fn}_{ln}{tag if suffix_num is not None else ''}"
+    return f"{local}@gmail.com"
+
+
+def _preview_identity_hint(run_index: int) -> tuple[str, str, str]:
+    """Return a deterministic distinct (first, last, gmail) suggestion without mutating live tracking state."""
+    idx = max(0, run_index - 1)
+    first = _FIRST_NAMES[(idx * 17 + 7) % len(_FIRST_NAMES)]
+    last = _LAST_NAMES[(idx * 23 + 11) % len(_LAST_NAMES)]
+    return first, last, _format_gmail_handle(first, last, idx + 1)
+
+
+def _allocate_unique_identity() -> tuple[str, str, str]:
+    """Allocate a fresh non-similar (first, last, gmail) avoiding recent first/last/full/email reuse."""
+    global _IDENTITY_SEQ
+    total_pairs = len(_FIRST_NAMES) * len(_LAST_NAMES)
+    with _IDENTITY_LOCK:
+        recent_f = set(_RECENT_FIRSTS)
+        recent_l = set(_RECENT_LASTS)
+        recent_full = set(_RECENT_FULL_NAMES)
+        recent_em = set(_RECENT_EMAILS)
+
+        chosen_pair: tuple[str, str, int] | None = None
+        for step in range(total_pairs):
+            idx = _IDENTITY_SEQ + step
+            first = _FIRST_NAMES[(idx * 17 + _IDENTITY_SALT) % len(_FIRST_NAMES)]
+            last = _LAST_NAMES[(idx * 23 + _IDENTITY_SALT) % len(_LAST_NAMES)]
+            fn_low, ln_low = first.lower(), last.lower()
+            full_low = f"{fn_low} {ln_low}"
+            if fn_low not in recent_f and ln_low not in recent_l and full_low not in recent_full:
+                chosen_pair = (first, last, idx)
+                _IDENTITY_SEQ = idx + 1
+                break
+
+        if chosen_pair is None:
+            for step in range(total_pairs):
+                idx = _IDENTITY_SEQ + step
+                first = _FIRST_NAMES[(idx * 17 + _IDENTITY_SALT) % len(_FIRST_NAMES)]
+                last = _LAST_NAMES[(idx * 23 + _IDENTITY_SALT) % len(_LAST_NAMES)]
+                full_low = f"{first.lower()} {last.lower()}"
+                if full_low not in recent_full:
+                    chosen_pair = (first, last, idx)
+                    _IDENTITY_SEQ = idx + 1
+                    break
+
+        if chosen_pair is None:
+            idx = _IDENTITY_SEQ
+            _IDENTITY_SEQ += 1
+            chosen_pair = (
+                _FIRST_NAMES[(idx * 17 + _IDENTITY_SALT) % len(_FIRST_NAMES)],
+                _LAST_NAMES[(idx * 23 + _IDENTITY_SALT) % len(_LAST_NAMES)],
+                idx,
+            )
+
+        first, last, seq = chosen_pair
+        email = _format_gmail_handle(first, last, seq)
+        bump = 101 + (seq % 800)
+        while email.lower() in recent_em:
+            email = _format_gmail_handle(first, last, seq, suffix_num=bump)
+            bump += 1
+
+        _RECENT_FIRSTS.append(first.lower())
+        _RECENT_LASTS.append(last.lower())
+        _RECENT_FULL_NAMES.append(f"{first.lower()} {last.lower()}")
+        _RECENT_EMAILS.append(email.lower())
+        return first, last, email
+
+
+def _name_tokens(raw: str) -> list[str]:
+    return re.findall(r"[a-z]{2,}", raw.lower())
+
+
+def _is_similar_or_cliche_identity(tokens: list[str], full_norm: str, email_low: str = "") -> bool:
+    if not tokens or any(t in _CLICHE_IDENTITY_TOKENS for t in tokens):
+        return True
+    with _IDENTITY_LOCK:
+        if full_norm and full_norm in _RECENT_FULL_NAMES:
+            return True
+        if email_low and email_low in _RECENT_EMAILS:
+            return True
+        if tokens[0] in _RECENT_FIRSTS or tokens[0] in _RECENT_LASTS:
+            return True
+        if len(tokens) > 1 and (tokens[-1] in _RECENT_LASTS or tokens[-1] in _RECENT_FIRSTS):
+            return True
+    return False
+
+
+def _record_identity_tokens(tokens: list[str], full_norm: str, email_low: str = "") -> None:
+    with _IDENTITY_LOCK:
+        if tokens:
+            _RECENT_FIRSTS.append(tokens[0])
+            if len(tokens) > 1:
+                _RECENT_LASTS.append(tokens[-1])
+        if full_norm:
+            _RECENT_FULL_NAMES.append(full_norm)
+        if email_low:
+            _RECENT_EMAILS.append(email_low)
+
+
+_NEMSU_PROGRAM_TO_DEPARTMENT: dict[str, str] = {
+    "BSCS": "Department of Computer Studies (DCS)",
+    "BSIT": "Department of Computer Studies (DCS)",
+    "BSCpE": "Department of Computer Studies (DCS)",
+    "BIndTech": "Department of Industrial Technology (DIT)",
+    "BSEd": "Department of Teacher Education (DTE)",
+    "BTLEd": "Department of Teacher Education (DTE)",
+    "BTVTEd": "Department of Teacher Education (DTE)",
+    "BSBA": "Department of Business Management (DBM)",
+    "BSHM": "Department of Business Management (DBM)",
+    "BSTM": "Department of Business Management (DBM)",
+    "BSCrim": "Department of Criminal Justice Education (DCJE)",
+}
+
+_ACADEMIC_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"", "n/a", "na", "none", "null", "unknown", "realistic value", "sample", "placeholder", "-"}
+)
+
+
+def _pick_coherent_nemsu_academic_pair(seed: int) -> tuple[str, str]:
+    prog = NEMSU_CANTILAN_PROGRAMS[abs(seed) % len(NEMSU_CANTILAN_PROGRAMS)]
+    dept = _NEMSU_PROGRAM_TO_DEPARTMENT.get(prog, NEMSU_CANTILAN_DEPARTMENTS[0])
+    return prog, dept
+
+
+def _apply_nemsu_academic_fallbacks(
+    schema: FormSchema,
+    rows: list[dict[str, Any]],
+    overrides: dict[str, Any] | None = None,
+    start_run_index: int = 1,
+) -> list[dict[str, Any]]:
+    """Fill missing/placeholder free-text department or program/course fields (no options list) with NEMSU-Cantilan defaults."""
+    pinned = {k for k, v in (overrides or {}).items() if v not in (None, "")}
+    prog_fields = [f for f in schema.fields if is_program_field(f) and f.key not in pinned and f.entry_id not in pinned]
+    dept_fields = [f for f in schema.fields if is_department_field(f) and f.key not in pinned and f.entry_id not in pinned]
+    if not prog_fields and not dept_fields:
+        return rows
+
+    for offset, row in enumerate(rows):
+        prog_default, dept_default = _pick_coherent_nemsu_academic_pair(start_run_index - 1 + offset)
+        chosen_prog: str | None = None
+
+        for pf in prog_fields:
+            raw_val = str(row.get(pf.key) or "").strip()
+            if raw_val.lower() in _ACADEMIC_PLACEHOLDERS:
+                row[pf.key] = prog_default
+                chosen_prog = prog_default
+            else:
+                chosen_prog = raw_val
+
+        paired_dept = _NEMSU_PROGRAM_TO_DEPARTMENT.get(chosen_prog or "", dept_default)
+        for df in dept_fields:
+            raw_val = str(row.get(df.key) or "").strip()
+            if raw_val.lower() in _ACADEMIC_PLACEHOLDERS:
+                row[df.key] = paired_dept
+
+    return rows
+
+
+def _enforce_gmail_and_unique_identities(
+    schema: FormSchema,
+    rows: list[dict[str, Any]],
+    overrides: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Ensure every generated/unpinned email uses @gmail.com and every name/email stays distinct and non-similar."""
+    pinned = {k for k, v in (overrides or {}).items() if v not in (None, "")}
+    name_fields = [f for f in schema.fields if _is_name_field(f) and f.key not in pinned and f.entry_id not in pinned]
+    email_fields = [f for f in schema.fields if _is_email_field(f) and f.key not in pinned and f.entry_id not in pinned]
+    if not name_fields and not email_fields:
+        return rows
+
+    for row in rows:
+        allocated: tuple[str, str, str] | None = None
+
+        for nf in name_fields:
+            raw_name = str(row.get(nf.key) or "").strip()
+            if not raw_name and not nf.required:
+                continue
+            tokens = _name_tokens(raw_name)
+            full_norm = " ".join(tokens)
+            if _is_similar_or_cliche_identity(tokens, full_norm):
+                allocated = allocated or _allocate_unique_identity()
+                row[nf.key] = f"{allocated[0]} {allocated[1]}"
+            else:
+                _record_identity_tokens(tokens, full_norm)
+
+        for ef in email_fields:
+            if allocated is not None:
+                row[ef.key] = allocated[2]
+                continue
+
+            raw_email = str(row.get(ef.key) or "").strip()
+            local_part, at_sign, domain = raw_email.partition("@")
+            local_tokens = _name_tokens(local_part) if at_sign else []
+            local_slug = re.sub(r"[^a-z0-9._-]", "", local_part.lower()).strip("._-")
+            cand_gmail = f"{local_slug}@gmail.com" if (at_sign and local_slug) else ""
+            full_norm = " ".join(local_tokens)
+
+            if not cand_gmail or not local_tokens or _is_similar_or_cliche_identity(local_tokens, full_norm, cand_gmail.lower()):
+                allocated = _allocate_unique_identity()
+                row[ef.key] = allocated[2]
+            else:
+                # Valid, unique, non-similar identity -> enforce @gmail.com domain cleanly
+                if domain.lower() != "gmail.com":
+                    with _IDENTITY_LOCK:
+                        taken = set(_RECENT_EMAILS)
+                    if cand_gmail.lower() in taken:
+                        allocated = _allocate_unique_identity()
+                        row[ef.key] = allocated[2]
+                        continue
+                row[ef.key] = cand_gmail
+                _record_identity_tokens(local_tokens, full_norm, cand_gmail.lower())
+
+    return rows
+
+
 def build_generation_prompts(
     schema: FormSchema,
     user_input: str,
@@ -362,8 +683,11 @@ def build_generation_prompts(
         "Output ONLY valid raw JSON (never Python/JS code or markdown)."
     )
 
+    sample_first, sample_last, sample_gmail = _preview_identity_hint(start_run_index)
+    sample_prog, sample_dept = _pick_coherent_nemsu_academic_pair(start_run_index - 1)
     sample_obj = {}
-    for spec in compact_fields[:4]:
+    for idx, spec in enumerate(compact_fields[:4]):
+        fld = target_fields[idx]
         q_low = spec["q"].lower()
         if spec.get("t") in ("chk", "grid_chk"):
             opts = option_sets.get(spec.get("os", ""), spec.get("opts", ["Option 1"]))
@@ -373,13 +697,17 @@ def build_generation_prompts(
         elif spec.get("opts"):
             sample_obj[spec["k"]] = spec["opts"][0]
         elif "email" in q_low:
-            sample_obj[spec["k"]] = "alex.reyes@example.com"
+            sample_obj[spec["k"]] = sample_gmail
         elif "age" in q_low:
             sample_obj[spec["k"]] = "20"
-        elif "program" in q_low or "course" in q_low:
-            sample_obj[spec["k"]] = "BSCS"
-        elif "name" in q_low and not spec.get("req"):
+        elif is_program_field(fld):
+            sample_obj[spec["k"]] = sample_prog
+        elif is_department_field(fld):
+            sample_obj[spec["k"]] = sample_dept
+        elif _is_name_field(fld) and not spec.get("req"):
             sample_obj[spec["k"]] = ""
+        elif _is_name_field(fld):
+            sample_obj[spec["k"]] = f"{sample_first} {sample_last}"
         else:
             sample_obj[spec["k"]] = "Realistic value"
 
@@ -401,11 +729,38 @@ def build_generation_prompts(
         else "Keep answers closely aligned with the prompt."
     )
 
+    has_identity_fields = any(_is_email_field(f) or _is_name_field(f) for f in target_fields)
+    identity_hints = ""
+    if has_identity_fields:
+        hints = [
+            f"#{start_run_index + i}: {fn} {ln} <{em}>"
+            for i in range(count)
+            for (fn, ln, em) in [_preview_identity_hint(start_run_index + i)]
+        ]
+        identity_hints = "Suggested distinct identities (use @gmail.com, avoid repeating first or last names): " + "; ".join(hints)
+
+    has_freetext_prog = any(is_program_field(f) for f in target_fields)
+    has_freetext_dept = any(is_department_field(f) for f in target_fields)
+    academic_hint = ""
+    if has_freetext_prog or has_freetext_dept:
+        academic_parts: list[str] = []
+        if has_freetext_prog:
+            academic_parts.append("Programs: " + ", ".join(NEMSU_CANTILAN_PROGRAMS))
+        if has_freetext_dept:
+            academic_parts.append("Departments: " + ", ".join(NEMSU_CANTILAN_DEPARTMENTS))
+        academic_hint = (
+            "Fallback NEMSU-Cantilan defaults for free-text program/department fields with no options list "
+            "(vary naturally across respondents unless User Input requests a specific one): "
+            + " | ".join(academic_parts)
+        )
+
     desc_snippet = (schema.description or "")[:360]
     parts = [
         f"Title: {schema.title[:180]}",
         f"Summary: {desc_snippet}" if desc_snippet else "",
         f"User Input: {user_input.strip() or 'Generate realistic balanced responses.'}",
+        identity_hints,
+        academic_hint,
         f"Pinned Overrides: {json.dumps({k: v for k, v in overrides.items() if v not in (None, '')}, ensure_ascii=False)}"
         if any(v not in (None, "") for v in overrides.values())
         else "",
@@ -415,8 +770,10 @@ def build_generation_prompts(
             "Rules: Pick exact strings from 'opts' or referenced Shared Option Set 'os'. "
             "For numbered scale/Likert options (like '4 - Always'), you may output just the leading number ('4') to save tokens. "
             "For 'chk'/'grid_chk' return an array of strings. Respect 'req' and 'val'. "
-            "For required short-text fields (e.g. age, program/course), give realistic domain-fit values (never 'N/A' or blank). "
-            "For course/program fields, ALWAYS use standard abbreviated codes (e.g., BSCS, BSIT, BSIS, BSCpE, BSEE, BSCE, BSBA, BSEd). "
+            "For required short-text fields (e.g. age, program/course, department), give realistic domain-fit values (never 'N/A' or blank). "
+            "For ALL email fields, ALWAYS output a realistic '@gmail.com' address (never '@example.com'). "
+            "Give each respondent a unique full name with different first AND last names from other respondents (never repeat Maria, Mika, Santos, Juan, Dela Cruz, Alex, or Sam). "
+            "For free-text course/program fields without an options list, use abbreviated codes (e.g., BSCS, BSIT, BSCpE, BIndTech, BSEd, BTLEd, BTVTEd, BSBA, BSHM, BSTM, BSCrim). "
             "If the form asks not to enter a real name or a name field is optional, leave it blank ''. "
             + diversity_line
         ),
@@ -730,9 +1087,11 @@ def heuristic_fallback_answers(schema: FormSchema, count: int, start_index: int 
     for offset in range(count):
         idx = start_index + offset
         row: dict[str, Any] = {}
+        first, last, gmail = _allocate_unique_identity()
+        prog_default, dept_default = _pick_coherent_nemsu_academic_pair(idx - 1)
         for f in schema.fields:
-            if f.key == "emailAddress":
-                row[f.key] = f"respondent{idx}@example.com"
+            if _is_email_field(f):
+                row[f.key] = gmail
                 continue
             continuing = [o.label for o in f.options if not o.is_other and o.next_page_index != -1]
             selectable = continuing or [o.label for o in f.options if not o.is_other]
@@ -756,16 +1115,16 @@ def heuristic_fallback_answers(schema: FormSchema, count: int, start_index: int 
                 row[f.key] = "01:15:00" if f.is_duration else "10:30"
             else:
                 t = f.display_title.lower()
-                if "email" in t:
-                    row[f.key] = f"user{idx}@example.com"
-                elif "name" in t and not f.required:
+                if _is_name_field(f) and not f.required:
                     row[f.key] = ""
-                elif "name" in t:
-                    row[f.key] = f"Respondent {idx}"
+                elif _is_name_field(f):
+                    row[f.key] = f"{first} {last}"
                 elif "age" in t:
                     row[f.key] = str(random.randint(19, 24))
-                elif "program" in t or "course" in t:
-                    row[f.key] = random.choice(["BSCS", "BSIT", "BSCpE", "BSIS", "BSEE"])
+                elif is_program_field(f):
+                    row[f.key] = prog_default
+                elif is_department_field(f):
+                    row[f.key] = dept_default
                 else:
                     row[f.key] = f"Sample response {idx} for {f.title}"
         out.append(row)
@@ -1202,7 +1561,7 @@ def generate_answer_batch(
     # also support splitting large forms (>22 fields) into 15-field section chunks cleanly.
     notes: list[str] = []
     try:
-        return _generate_chunk_for_fields(
+        res = _generate_chunk_for_fields(
             schema=schema,
             fields_subset=active_fields,
             user_input=user_input,
@@ -1213,6 +1572,9 @@ def generate_answer_batch(
             status_cb=status_cb,
             stop_check=stop_check,
         )
+        _enforce_gmail_and_unique_identities(schema, res.answers_list, overrides=overrides)
+        _apply_nemsu_academic_fallbacks(schema, res.answers_list, overrides=overrides, start_run_index=start_run_index)
+        return res
     except AIProviderError as first_err:
         notes.append(str(first_err))
         if len(active_fields) > 15 and not first_err.rate_limited:
@@ -1236,6 +1598,8 @@ def generate_answer_batch(
                     last_prov, last_model = sub_res.provider_used, sub_res.model_used
                     for i in range(count):
                         merged_runs[i].update(sub_res.answers_list[i])
+                _enforce_gmail_and_unique_identities(schema, merged_runs, overrides=overrides)
+                _apply_nemsu_academic_fallbacks(schema, merged_runs, overrides=overrides, start_run_index=start_run_index)
                 return AIGenerationResult(
                     answers_list=merged_runs,
                     provider_used=last_prov,
@@ -1324,6 +1688,8 @@ def repair_answers_with_ai(
         parsed = extract_json_payload(raw)
         repaired_slice = _normalize_batch_response(parsed, 1, slice_fields, alias_to_key)[0]
         merged.update(repaired_slice)
+    _enforce_gmail_and_unique_identities(schema, [merged])
+    _apply_nemsu_academic_fallbacks(schema, [merged])
     return merged
 
 

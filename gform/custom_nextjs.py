@@ -367,7 +367,7 @@ def build_custom_nextjs_payload(
 
     payload: dict[str, Any] = {
         "name": str(normalized_by_key.get("name") or ""),
-        "email": str(normalized_by_key.get("email") or "student@example.com"),
+        "email": str(normalized_by_key.get("email") or "respondent@gmail.com"),
         "age": age_num,
         "program": str(normalized_by_key.get("program") or "BSCS"),
         "yearLevel": str(normalized_by_key.get("yearLevel") or "1st Year"),
