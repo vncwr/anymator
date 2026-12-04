@@ -34,6 +34,7 @@ const aels = {
   statRevoked: $("statRevoked"),
   statRuns: $("statRuns"),
   statIpAlerts: $("statIpAlerts"),
+  statIpAlertsLabel: $("statIpAlertsLabel"),
   autoRefreshToggle: $("autoRefreshToggle"),
   refreshAdminBtn: $("refreshAdminBtn"),
   newKeyBtn: $("newKeyBtn"),
@@ -247,8 +248,9 @@ async function loadOverview() {
     aels.statRevoked.textContent = String(data.stats.revoked_keys);
     aels.statRuns.textContent = Number(data.stats.total_runs_used || 0).toLocaleString();
     aels.statIpAlerts.textContent = String(data.stats.ip_violations);
-    document.querySelector('.adm-stat[data-jump="pending"]').classList.toggle("is-attention", data.stats.pending_keys > 0);
-    document.querySelector('.adm-stat[data-jump="alerts"]').classList.toggle("is-attention", data.stats.ip_violations > 0);
+    aels.statIpAlertsLabel.textContent = data.stats.ip_violations === 1 ? "IP alert" : "IP alerts";
+    aels.statPending.parentElement.classList.toggle("is-attention", data.stats.pending_keys > 0);
+    aels.statIpAlerts.parentElement.classList.toggle("is-attention", data.stats.ip_violations > 0);
 
     adminState.keys = data.keys || [];
     adminState.logs = data.logs || [];
@@ -736,19 +738,6 @@ document.querySelector(".adm-tabs").addEventListener("keydown", (e) => {
   const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
   next.focus();
   switchView(next.dataset.view);
-});
-
-document.querySelector(".adm-stats").addEventListener("click", (e) => {
-  const stat = e.target.closest("[data-jump]");
-  if (!stat) return;
-  const jump = stat.dataset.jump;
-  if (jump === "alerts") {
-    switchView("logs");
-    setLogFilter("alerts");
-  } else {
-    switchView("keys");
-    setStatusFilter(jump);
-  }
 });
 
 aels.refreshAdminBtn.addEventListener("click", async () => {

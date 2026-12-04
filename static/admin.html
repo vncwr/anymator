@@ -67,23 +67,13 @@
           </div>
         </div>
 
-        <div class="adm-stats" role="list">
-          <button type="button" class="adm-stat is-warn" data-jump="pending" role="listitem">
-            <span class="adm-stat-val" id="statPending">0</span><span class="adm-stat-label">Pending</span>
-          </button>
-          <button type="button" class="adm-stat is-ok" data-jump="active" role="listitem">
-            <span class="adm-stat-val" id="statActive">0</span><span class="adm-stat-label">Active</span>
-          </button>
-          <button type="button" class="adm-stat" data-jump="revoked" role="listitem">
-            <span class="adm-stat-val" id="statRevoked">0</span><span class="adm-stat-label">Revoked</span>
-          </button>
-          <div class="adm-stat is-static" role="listitem">
-            <span class="adm-stat-val" id="statRuns">0</span><span class="adm-stat-label">Runs used</span>
-          </div>
-          <button type="button" class="adm-stat is-err" data-jump="alerts" role="listitem">
-            <span class="adm-stat-val" id="statIpAlerts">0</span><span class="adm-stat-label">IP alerts</span>
-          </button>
-        </div>
+        <p class="adm-summary" aria-live="polite">
+          <span class="adm-sum tone-warn"><b id="statPending">0</b> pending</span>
+          <span class="adm-sum"><b id="statActive">0</b> active</span>
+          <span class="adm-sum"><b id="statRevoked">0</b> revoked</span>
+          <span class="adm-sum"><b id="statRuns">0</b> runs used</span>
+          <span class="adm-sum tone-err"><b id="statIpAlerts">0</b> <span id="statIpAlertsLabel">IP alerts</span></span>
+        </p>
 
         <div class="adm-tabs" role="tablist" aria-label="Admin views">
           <button type="button" class="adm-tab active" role="tab" id="admTabKeys" aria-controls="admPanelKeys" aria-selected="true" data-view="keys">

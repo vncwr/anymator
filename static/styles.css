@@ -2154,102 +2154,36 @@ select {
   animation: spin 0.8s linear infinite;
 }
 
-/* Stats: swipeable strip on phones */
-.adm-stats {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(104px, 1fr);
-  gap: 8px;
-  margin: 0 -14px;
-  padding: 2px 14px 4px;
-  overflow-x: auto;
-  scroll-snap-type: x mandatory;
-  scrollbar-width: none;
-}
-
-.adm-stats::-webkit-scrollbar {
-  display: none;
-}
-
-.adm-stat {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 12px 14px;
-  border-radius: var(--r);
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--text);
-  font-family: inherit;
-  text-align: left;
-  scroll-snap-align: start;
-  cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-
-.adm-stat:hover:not(.is-static) {
-  border-color: var(--line-strong);
-}
-
-.adm-stat.is-static {
-  cursor: default;
-}
-
-.adm-stat-val {
-  font-size: 22px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  line-height: 1.2;
-  font-variant-numeric: tabular-nums;
-}
-
-.adm-stat-label {
-  font-size: 12px;
-  font-weight: 500;
+/* Informational stats: one line that wraps between items */
+.adm-summary {
+  margin: -4px 0 0;
+  font-size: 13.5px;
+  line-height: 1.7;
   color: var(--muted);
+}
+
+.adm-sum {
   white-space: nowrap;
 }
 
-.adm-stat.is-warn .adm-stat-val {
+.adm-sum:not(:last-child)::after {
+  content: " ·";
+  color: var(--faint);
+}
+
+.adm-sum b {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.adm-sum.tone-warn.is-attention b {
   color: var(--warn);
 }
 
-.adm-stat.is-ok .adm-stat-val {
-  color: var(--ok);
-}
-
-.adm-stat.is-err .adm-stat-val {
+.adm-sum.tone-err.is-attention,
+.adm-sum.tone-err.is-attention b {
   color: var(--err);
-}
-
-.adm-stat.is-attention.is-warn {
-  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
-  background: var(--warn-bg);
-}
-
-.adm-stat.is-attention.is-err {
-  border-color: color-mix(in srgb, var(--err) 40%, transparent);
-  background: var(--err-bg);
-}
-
-.adm-stat.is-attention::after {
-  content: "";
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-}
-
-.adm-stat.is-attention.is-warn::after {
-  background: var(--warn);
-}
-
-.adm-stat.is-attention.is-err::after {
-  background: var(--err);
 }
 
 /* View tabs */
@@ -2808,14 +2742,6 @@ select {
     display: block;
   }
 
-  .adm-stats {
-    grid-auto-flow: row;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    margin: 0;
-    padding: 0;
-    overflow: visible;
-  }
-
   .adm-tabs {
     width: 320px;
   }
@@ -2836,10 +2762,6 @@ select {
 
   .adm-key-filter {
     flex-basis: 100%;
-  }
-
-  .adm-stat-val {
-    font-size: 24px;
   }
 
   .tab-pane {
