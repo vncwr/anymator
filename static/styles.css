@@ -159,11 +159,13 @@ textarea:focus {
 }
 
 .topbar {
-  height: 50px;
+  min-height: 50px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
-  padding: 0 16px;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   position: sticky;
@@ -171,8 +173,33 @@ textarea:focus {
   z-index: 30;
 }
 
+.topbar.topbar-end {
+  justify-content: flex-end;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.brand-mark {
+  width: 10px;
+  height: 10px;
+  background: var(--accent);
+}
+
+.brand-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
 .topbar-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -193,12 +220,27 @@ textarea:focus {
   min-width: 0;
 }
 
-.sidebar .panel,
-.card {
+.sidebar .panel {
   background: var(--panel);
   border: 1px solid var(--line);
   display: flex;
   flex-direction: column;
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.row-inline {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .content {
@@ -1186,20 +1228,29 @@ textarea:focus {
     padding: 8px 12px;
   }
 
-  .topbar-meta {
+  .topbar.topbar-end .topbar-meta {
     width: 100%;
-    flex-wrap: wrap;
     justify-content: flex-end;
+  }
+
+  .topbar-meta {
+    flex-wrap: wrap;
     gap: 6px;
   }
 
   .workspace {
-    padding: 12px 12px calc(136px + env(safe-area-inset-bottom, 0px));
+    padding: 10px 12px calc(128px + env(safe-area-inset-bottom, 0px));
+    gap: 12px;
+  }
+
+  .admin-workspace {
+    padding: 12px;
     gap: 12px;
   }
 
   .sidebar-section {
-    padding: 12px;
+    padding: 11px 12px;
+    gap: 8px;
   }
 
   .tabbar {
@@ -1254,6 +1305,19 @@ textarea:focus {
     grid-template-columns: 1fr;
   }
 
+  .subgrid.subgrid-keep {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .row-inline {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .row-inline .field {
+    width: 100% !important;
+  }
+
   .metrics {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -1265,6 +1329,7 @@ textarea:focus {
     margin-left: 0;
     display: grid;
     grid-template-columns: 1fr 1fr;
+    align-items: center;
   }
 
   .kv-table tr {
@@ -1282,6 +1347,62 @@ textarea:focus {
     border-top: none;
     overflow-wrap: anywhere;
     word-break: break-word;
+  }
+
+  /* Responsive stacked table cards for /admin on smartphones */
+  .data-table-wrap {
+    border: none;
+    background: transparent;
+  }
+
+  .data-table thead {
+    display: none;
+  }
+
+  .data-table,
+  .data-table tbody,
+  .data-table tr {
+    display: block;
+    width: 100%;
+  }
+
+  .data-table tr {
+    background: var(--sunken);
+    border: 1px solid var(--line);
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+
+  .data-table td {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .data-table td:last-child {
+    border-bottom: none;
+    padding-bottom: 2px;
+  }
+
+  .data-table td::before {
+    content: attr(data-label);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+
+  .data-table td.td-actions .badges {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
   }
 
   .quota-rule {

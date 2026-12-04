@@ -79,7 +79,13 @@ aels.themeToggleBtn.addEventListener("click", () => {
 });
 
 try {
-  applyTheme(localStorage.getItem("gform_theme") || "dark");
+  let savedTheme = localStorage.getItem("gform_theme");
+  if (!savedTheme) {
+    const prefersLight =
+      window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    savedTheme = prefersLight ? "light" : "dark";
+  }
+  applyTheme(savedTheme);
 } catch {
   applyTheme("dark");
 }
@@ -103,31 +109,31 @@ function renderKeysTable() {
     const quotaText = k.max_runs > 0 ? `${k.runs_used} / ${k.max_runs}` : `${k.runs_used} / ∞`;
 
     tr.innerHTML = `
-      <td>
+      <td data-label="User / Key">
         <div><strong>${esc(k.label || "(unnamed)")}</strong></div>
         <div class="mono muted-note">${esc(k.key_prefix)} · ${esc(k.key_id)}</div>
         <div class="muted-note">Req IP: <span class="mono">${esc(k.requested_ip || "-")}</span></div>
       </td>
-      <td><span class="pill ${badgeCls}">${esc(k.status)}</span></td>
-      <td>
+      <td data-label="Status"><span class="pill ${badgeCls}">${esc(k.status)}</span></td>
+      <td data-label="Runs">
         <div>${esc(quotaText)}</div>
         <div style="margin-top:4px;display:flex;gap:4px;align-items:center">
           <span class="muted-note">Cap:</span>
           <input type="number" min="0" class="num-mini k-max-runs" value="${esc(k.max_runs)}">
         </div>
       </td>
-      <td>
+      <td data-label="IP Lock">
         <div class="badges">${boundList || '<span class="muted-note">Unbound</span>'}</div>
         <div style="margin-top:4px;display:flex;gap:4px;align-items:center">
           <span class="muted-note">Max IPs:</span>
           <input type="number" min="0" class="num-mini k-max-ips" value="${esc(k.max_ips)}">
         </div>
       </td>
-      <td>
+      <td data-label="Last Seen">
         <div class="mono">${esc(k.last_ip || "-")}</div>
         <div class="muted-note">${esc(fmtTime(k.last_used_at || k.created_at))}</div>
       </td>
-      <td>
+      <td data-label="Actions" class="td-actions">
         <div class="badges">
           ${
             k.status !== "active"
@@ -220,16 +226,16 @@ function renderLogsTable() {
           : "pill-err";
       return `
         <tr>
-          <td class="muted-note">${esc(fmtTime(lg.created_at))}</td>
-          <td>
+          <td data-label="Time" class="muted-note">${esc(fmtTime(lg.created_at))}</td>
+          <td data-label="User / Key">
             <div>${esc(lg.label || "-")}</div>
             <div class="mono muted-note">${esc(lg.key_prefix)}</div>
           </td>
-          <td class="mono">${esc(lg.client_ip)}</td>
-          <td class="mono">${esc(lg.action)}</td>
-          <td><span class="pill ${statusCls}">${esc(lg.status)}</span></td>
-          <td>${esc(lg.succeeded_runs)}/${esc(lg.requested_runs || lg.succeeded_runs + lg.failed_runs)}</td>
-          <td>
+          <td data-label="Client IP" class="mono">${esc(lg.client_ip)}</td>
+          <td data-label="Action" class="mono">${esc(lg.action)}</td>
+          <td data-label="Status"><span class="pill ${statusCls}">${esc(lg.status)}</span></td>
+          <td data-label="Runs">${esc(lg.succeeded_runs)}/${esc(lg.requested_runs || lg.succeeded_runs + lg.failed_runs)}</td>
+          <td data-label="Target & Details">
             <div class="mono muted-note">${esc(lg.target_url || "-")}</div>
             <div>${esc(lg.detail || "")}</div>
             <div class="muted-note">${esc((lg.user_agent || "").slice(0, 70))}</div>

@@ -1450,9 +1450,10 @@ def _call_gemini(system_msg: str, user_msg: str, model: str, api_key: str) -> tu
 
 def list_ollama_models(base_url: str = "http://localhost:11434") -> list[str]:
     """Query local Ollama for installed models; returns empty list if Ollama is not running."""
+    target = base_url.rstrip("/").replace("://localhost:", "://127.0.0.1:")
     try:
-        with httpx.Client(timeout=2.0) as client:
-            resp = client.get(f"{base_url.rstrip('/')}/api/tags")
+        with httpx.Client(timeout=httpx.Timeout(0.5, connect=0.2)) as client:
+            resp = client.get(f"{target}/api/tags")
             if resp.status_code == 200:
                 models = resp.json().get("models") or []
                 return [str(m.get("name")) for m in models if m.get("name")]
