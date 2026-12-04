@@ -92,6 +92,25 @@ const els = {
   runRecords: document.getElementById("runRecords"),
   exportJsonBtn: document.getElementById("exportJsonBtn"),
   exportCsvBtn: document.getElementById("exportCsvBtn"),
+  lockNote: document.getElementById("lockNote"),
+  dryRunHint: document.getElementById("dryRunHint"),
+  miniProgress: document.getElementById("miniProgress"),
+  miniProgressLabel: document.getElementById("miniProgressLabel"),
+  miniProgressText: document.getElementById("miniProgressText"),
+  miniProgressFill: document.getElementById("miniProgressFill"),
+  toastRegion: document.getElementById("toastRegion"),
+  runConfirmDialog: document.getElementById("runConfirmDialog"),
+  runConfirmBadge: document.getElementById("runConfirmBadge"),
+  runConfirmTitle: document.getElementById("runConfirmTitle"),
+  runConfirmSub: document.getElementById("runConfirmSub"),
+  runConfirmSummary: document.getElementById("runConfirmSummary"),
+  runConfirmWarn: document.getElementById("runConfirmWarn"),
+  runConfirmBtn: document.getElementById("runConfirmBtn"),
+  inspectorToolbar: document.getElementById("inspectorToolbar"),
+  inspectorSearch: document.getElementById("inspectorSearch"),
+  inspectorFilter: document.getElementById("inspectorFilter"),
+  inspectorFilterNote: document.getElementById("inspectorFilterNote"),
+  toggleAllPagesBtn: document.getElementById("toggleAllPagesBtn"),
 };
 
 function esc(str) {
@@ -143,7 +162,10 @@ function setHealth(ok, label) {
 
 function switchTab(tabName, scrollMobile = false) {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === tabName);
+    const isActive = btn.dataset.tab === tabName;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    btn.tabIndex = isActive ? 0 : -1;
   });
   document.querySelectorAll(".tab-pane").forEach((pane) => {
     pane.classList.toggle("active", pane.id === `tab-${tabName}`);
@@ -152,6 +174,102 @@ function switchTab(tabName, scrollMobile = false) {
     const contentEl = document.querySelector(".content");
     if (contentEl) contentEl.scrollIntoView({ behavior: "smooth", block: "start" });
   }
+}
+
+// ---------- Feedback helpers ----------
+
+function toast(message, tone = "info", ms = 3600) {
+  if (!els.toastRegion) return;
+  const item = document.createElement("div");
+  item.className = `toast toast-${tone}`;
+  item.textContent = message;
+  els.toastRegion.appendChild(item);
+  while (els.toastRegion.children.length > 3) {
+    els.toastRegion.removeChild(els.toastRegion.firstElementChild);
+  }
+  const dismiss = () => {
+    item.classList.add("is-leaving");
+    setTimeout(() => item.remove(), 200);
+  };
+  item.addEventListener("click", dismiss);
+  setTimeout(dismiss, tone === "error" ? Math.max(ms, 6000) : ms);
+}
+
+function setBusy(btn, busy, busyLabel = "") {
+  if (!btn) return;
+  if (busy) {
+    if (!btn.dataset.idleLabel) btn.dataset.idleLabel = btn.textContent;
+    if (busyLabel) btn.textContent = busyLabel;
+    btn.classList.add("is-loading");
+    btn.setAttribute("aria-busy", "true");
+    btn.disabled = true;
+  } else {
+    if (btn.dataset.idleLabel) btn.textContent = btn.dataset.idleLabel;
+    delete btn.dataset.idleLabel;
+    btn.classList.remove("is-loading");
+    btn.removeAttribute("aria-busy");
+    btn.disabled = false;
+  }
+}
+
+function isUnlocked() {
+  return Boolean(state.keyRecord && state.keyRecord.status === "active");
+}
+
+function applyLockState() {
+  const locked = !isUnlocked();
+  document.querySelectorAll(".sidebar-section.gated").forEach((section) => {
+    section.classList.toggle("is-locked", locked);
+    section.inert = locked;
+  });
+  if (els.lockNote) {
+    els.lockNote.classList.toggle("hidden", !locked);
+    const span = els.lockNote.querySelector("span");
+    if (span) {
+      span.textContent =
+        state.keyRecord?.status === "pending"
+          ? "Your key is waiting for admin approval. Select Verify once it's approved."
+          : "Verify an approved access key to unlock form setup and runs.";
+    }
+  }
+  [els.inspectBtn, els.previewBtn, els.startBtn].forEach((btn) => {
+    if (!btn) return;
+    btn.classList.toggle("is-locked", locked);
+    btn.setAttribute("aria-disabled", locked ? "true" : "false");
+  });
+}
+
+function requireUnlocked() {
+  if (isUnlocked()) return true;
+  toast(
+    state.keyRecord?.status === "pending"
+      ? "Your key is pending admin approval."
+      : "Verify an approved access key first.",
+    "warn"
+  );
+  els.accessKeyInput.focus();
+  els.accessKeyInput.scrollIntoView({ behavior: "smooth", block: "center" });
+  return false;
+}
+
+function updateDryRunUI() {
+  const dry = els.dryRunToggle.checked;
+  if (els.startBtn && !els.startBtn.classList.contains("is-loading")) {
+    els.startBtn.textContent = dry ? "Start dry run" : "Run automation";
+  }
+  els.startBtn?.classList.toggle("is-live", !dry);
+  if (els.dryRunHint) {
+    els.dryRunHint.textContent = dry ? "Safe mode: nothing is submitted" : "Live: responses will be submitted";
+    els.dryRunHint.classList.toggle("is-live", !dry);
+  }
+}
+
+function updateMiniProgress(completed, total, label) {
+  if (!els.miniProgress) return;
+  const pct = total ? Math.round((completed / total) * 100) : 0;
+  els.miniProgressFill.style.width = `${pct}%`;
+  els.miniProgressText.textContent = `${completed} / ${total}`;
+  if (label) els.miniProgressLabel.textContent = label;
 }
 
 function authHeaders(extra = {}) {
@@ -204,6 +322,7 @@ if (els.brandHomeBtn) {
 }
 
 function updateChecklist() {
+  applyLockState();
   const keyOk = Boolean(state.keyRecord && state.keyRecord.status === "active");
   const hasUrl = parseUrls().length > 0;
   const hasInspected = Array.isArray(state.inspectedForms) && state.inspectedForms.some((f) => f && f.ok);
@@ -615,6 +734,7 @@ async function initBackend() {
       .join("");
 
     loadLocalSettings();
+    updateDryRunUI();
     updateProviderUI(false);
     await verifyCurrentKey(true);
     updateDocumentTitle();
@@ -802,16 +922,76 @@ function renderOverrideInput(url, field) {
   `;
 }
 
+const inspectorUi = { query: "", filter: "all" };
+
+function isFieldCustomized(url, key) {
+  const ovr = state.overridesByUrl[url] && state.overridesByUrl[url][key];
+  return Boolean(ovr) || getFieldDistributions(url, key).length > 0;
+}
+
+function updateToggleAllLabel() {
+  if (!els.toggleAllPagesBtn) return;
+  const pages = [...els.inspectorContent.querySelectorAll(".page-block")];
+  const anyOpen = pages.some((p) => p.open);
+  els.toggleAllPagesBtn.textContent = anyOpen ? "Collapse all" : "Expand all";
+}
+
+function applyInspectorFilter() {
+  const q = inspectorUi.query.trim().toLowerCase();
+  const mode = inspectorUi.filter;
+  const active = Boolean(q) || mode !== "all";
+  let shown = 0;
+  let total = 0;
+  els.inspectorContent.querySelectorAll(".page-block").forEach((page) => {
+    let pageShown = 0;
+    let pageCustom = 0;
+    const items = page.querySelectorAll(".field-item");
+    items.forEach((it) => {
+      total++;
+      const custom = isFieldCustomized(it.dataset.url, it.dataset.key);
+      it.classList.toggle("is-custom", custom);
+      if (custom) pageCustom++;
+      let match = true;
+      if (q && !(it.dataset.search || "").includes(q)) match = false;
+      if (mode === "required" && it.dataset.required !== "1") match = false;
+      if (mode === "custom" && !custom) match = false;
+      it.classList.toggle("hidden", !match);
+      if (match) {
+        pageShown++;
+        shown++;
+      }
+    });
+    const badge = page.querySelector(".page-custom");
+    if (badge) {
+      badge.textContent = `${pageCustom} customized`;
+      badge.classList.toggle("hidden", !pageCustom);
+    }
+    page.classList.toggle("hidden", active && pageShown === 0);
+    if (active && pageShown > 0) page.open = true;
+  });
+  if (els.inspectorFilterNote) {
+    els.inspectorFilterNote.textContent = active
+      ? shown
+        ? `Showing ${shown} of ${total} fields`
+        : "No fields match this filter."
+      : "";
+  }
+  updateToggleAllLabel();
+}
+
 function renderInspector(forms) {
   updateChecklist();
   els.inspectorContent.innerHTML = "";
+  const hasFields = forms.some((f) => f && f.ok && f.schema && f.schema.field_count > 0);
+  els.inspectorToolbar?.classList.toggle("hidden", !hasFields);
   if (!forms.length) {
     els.inspectorEmpty.classList.remove("hidden");
     return;
   }
   els.inspectorEmpty.classList.add("hidden");
+  const openAllByDefault = window.innerWidth >= 640;
 
-  for (const item of forms) {
+  for (const [formIdx, item] of forms.entries()) {
     const card = document.createElement("div");
     card.className = "form-card";
 
@@ -863,8 +1043,11 @@ function renderInspector(forms) {
             const valHtml = f.validation
               ? `<span class="pill pill-warn">${esc(f.validation.description)}</span>`
               : "";
+            const searchText = `${f.display_title} ${f.key} ${f.type_name}`.toLowerCase();
             return `
-              <div class="field-item">
+              <div class="field-item" data-url="${esc(item.url)}" data-key="${esc(f.key)}" data-required="${
+                f.required ? "1" : "0"
+              }" data-search="${esc(searchText)}">
                 <div class="field-top">
                   <div class="field-title">${esc(f.display_title)}</div>
                   <div class="badges">
@@ -894,18 +1077,39 @@ function renderInspector(forms) {
           })
           .join("");
 
+        const isOpen = openAllByDefault || p.index === 0;
         return `
-          <div class="page-block">
-            <div class="page-head">
-              <strong>Page ${p.index + 1} · ${esc(p.title)}</strong>
-              <span class="pill">${esc(nextLabel)}</span>
+          <details class="page-block" id="insp-f${formIdx}-p${p.index}" ${isOpen ? "open" : ""}>
+            <summary class="page-head">
+              <span class="page-chev" aria-hidden="true"></span>
+              <span class="page-title">
+                <strong>Page ${p.index + 1} · ${esc(p.title)}</strong>
+                <span class="muted-note">${p.fields.length} field(s)</span>
+              </span>
+              <span class="page-meta">
+                <span class="pill pill-accent page-custom hidden"></span>
+                <span class="pill">${esc(nextLabel)}</span>
+              </span>
+            </summary>
+            <div class="page-body">
+              ${p.description ? `<p class="micro-note">${esc(p.description)}</p>` : ""}
+              ${fieldsHtml || '<div class="muted-note">No inputs in this section.</div>'}
             </div>
-            ${p.description ? `<p class="micro-note">${esc(p.description)}</p>` : ""}
-            ${fieldsHtml || '<div class="muted-note">No inputs in this section.</div>'}
-          </div>
+          </details>
         `;
       })
       .join("");
+    const jumpHtml =
+      s.pages.length > 1
+        ? `<nav class="page-jump" aria-label="Jump to page">${s.pages
+            .map(
+              (p) =>
+                `<button type="button" class="text-chip page-jump-btn" data-target="insp-f${formIdx}-p${p.index}" title="${esc(
+                  p.title
+                )}">P${p.index + 1}</button>`
+            )
+            .join("")}</nav>`
+        : "";
 
     card.innerHTML = `
       <div class="form-card-head">
@@ -923,6 +1127,7 @@ function renderInspector(forms) {
       ${s.description ? `<p class="micro-note">${esc(s.description)}</p>` : ""}
       ${blockersHtml}
       ${warningsHtml}
+      ${jumpHtml}
       ${pagesHtml}
     `;
     els.inspectorContent.appendChild(card);
@@ -931,9 +1136,38 @@ function renderInspector(forms) {
   els.inspectorContent.querySelectorAll(".override-input").forEach((input) => {
     input.addEventListener("change", (e) => {
       setOverride(e.target.dataset.url, e.target.dataset.key, e.target.value.trim());
+      applyInspectorFilter();
     });
   });
+  els.inspectorContent.querySelectorAll(".page-block").forEach((page) => {
+    page.addEventListener("toggle", updateToggleAllLabel);
+  });
+  applyInspectorFilter();
 }
+
+els.inspectorSearch?.addEventListener("input", (e) => {
+  inspectorUi.query = e.target.value;
+  applyInspectorFilter();
+});
+
+els.inspectorFilter?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-filter]");
+  if (!btn) return;
+  inspectorUi.filter = btn.dataset.filter;
+  els.inspectorFilter.querySelectorAll("[data-filter]").forEach((b) => {
+    const on = b === btn;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  applyInspectorFilter();
+});
+
+els.toggleAllPagesBtn?.addEventListener("click", () => {
+  const pages = [...els.inspectorContent.querySelectorAll(".page-block")];
+  const open = !pages.some((p) => p.open);
+  pages.forEach((p) => (p.open = open));
+  updateToggleAllLabel();
+});
 
 function refreshQuotaBoxEl(url, key) {
   const field = findInspectedField(url, key);
@@ -946,9 +1180,19 @@ function refreshQuotaBoxEl(url, key) {
       break;
     }
   }
+  applyInspectorFilter();
 }
 
 els.inspectorContent.addEventListener("click", (e) => {
+  const jumpBtn = e.target.closest(".page-jump-btn");
+  if (jumpBtn) {
+    const target = document.getElementById(jumpBtn.dataset.target);
+    if (target) {
+      target.open = true;
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    return;
+  }
   const clearBtn = e.target.closest(".form-clear-rules-btn");
   if (clearBtn) {
     const url = clearBtn.dataset.url;
@@ -1123,6 +1367,8 @@ function setRunningState(running) {
   els.stopBtn.classList.toggle("hidden", !running);
   els.inspectBtn.disabled = running;
   els.previewBtn.disabled = running;
+  els.miniProgress?.classList.toggle("hidden", !running);
+  document.querySelector(".actions")?.classList.toggle("is-running", running);
 }
 
 const LIKERT_OPT_RE =
@@ -1203,7 +1449,7 @@ if (els.toggleShowKeyBtn) {
 if (els.clearTabKeysBtn) {
   els.clearTabKeysBtn.addEventListener("click", () => {
     if (state.running) {
-      alert("Stop the active job in this tab before clearing its keys.");
+      toast("Stop the active job in this tab before clearing its keys.", "warn");
       return;
     }
     els.accessKeyInput.value = "";
@@ -1213,11 +1459,24 @@ if (els.clearTabKeysBtn) {
     renderPoolRows();
     saveLocalSettings(false);
     updateKeyUI(null, "Tab keys cleared. Enter or generate a key for this tab only.");
+    toast("Keys cleared for this tab.");
     els.accessKeyInput.focus();
   });
 }
 
-els.verifyKeyBtn.addEventListener("click", () => verifyCurrentKey(false));
+els.verifyKeyBtn.addEventListener("click", async () => {
+  if (!els.accessKeyInput.value.trim()) {
+    toast("Enter an access key to verify.", "warn");
+    els.accessKeyInput.focus();
+    return;
+  }
+  setBusy(els.verifyKeyBtn, true, "Verifying");
+  const ok = await verifyCurrentKey(false);
+  setBusy(els.verifyKeyBtn, false);
+  if (ok) toast("Access key verified.", "ok");
+  else if (state.keyRecord?.status === "pending") toast("Key is still pending admin approval.", "warn");
+  else toast("Key could not be verified.", "error");
+});
 els.accessKeyInput.addEventListener("input", () => {
   state.accessKey = els.accessKeyInput.value.trim();
   saveLocalSettings(true);
@@ -1225,7 +1484,7 @@ els.accessKeyInput.addEventListener("input", () => {
 els.accessKeyInput.addEventListener("change", () => verifyCurrentKey(false));
 
 els.requestKeyBtn.addEventListener("click", async () => {
-  els.requestKeyBtn.disabled = true;
+  setBusy(els.requestKeyBtn, true, "Requesting");
   try {
     const res = await fetch("/api/keys/request", {
       method: "POST",
@@ -1253,18 +1512,20 @@ els.requestKeyBtn.addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(data.key);
           copyBtn.textContent = "Copied";
+          toast("Key copied to clipboard.", "ok");
         } catch {
           copyBtn.textContent = "Select & Copy";
         }
       });
     }
     updateKeyUI(data.record);
+    toast("Key requested. Save it, then wait for admin approval.", "ok");
   } catch (err) {
     els.generatedKeyBox.className = "inline-note is-err";
     els.generatedKeyBox.textContent = `Network error: ${err}`;
     els.generatedKeyBox.classList.remove("hidden");
   } finally {
-    els.requestKeyBtn.disabled = false;
+    setBusy(els.requestKeyBtn, false);
   }
 });
 
@@ -1295,6 +1556,7 @@ els.addPoolApiBtn.addEventListener("click", () => {
   (el) => el.addEventListener("change", () => saveLocalSettings(false))
 );
 els.formUrls.addEventListener("input", () => updateChecklist());
+els.dryRunToggle.addEventListener("change", updateDryRunUI);
 
 document.querySelectorAll(".text-chip[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -1316,8 +1578,23 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
+document.querySelector(".tabbar")?.addEventListener("keydown", (e) => {
+  const tabs = [...document.querySelectorAll(".tab-btn")];
+  const idx = tabs.indexOf(document.activeElement);
+  if (idx < 0) return;
+  let next = -1;
+  if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+  else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = tabs.length - 1;
+  if (next < 0) return;
+  e.preventDefault();
+  tabs[next].focus();
+  switchTab(tabs[next].dataset.tab);
+});
+
 els.testAiBtn.addEventListener("click", async () => {
-  els.testAiBtn.disabled = true;
+  setBusy(els.testAiBtn, true, "Testing");
   els.aiTestResult.className = "inline-note";
   els.aiTestResult.textContent = "Testing connection...";
   els.aiTestResult.classList.remove("hidden");
@@ -1334,27 +1611,30 @@ els.testAiBtn.addEventListener("click", async () => {
         ? " · " + data.results.map((r) => `${r.name}: ${r.ok ? "ok" : "fail"}`).join(", ")
         : "";
       els.aiTestResult.textContent = `Connected: ${data.provider} (${data.model})${details}`;
+      toast("AI connection OK.", "ok");
     } else {
       els.aiTestResult.className = "inline-note is-err";
       els.aiTestResult.textContent = `Failed: ${data.error}`;
+      toast("AI connection failed.", "error");
       if (res.status === 401 || res.status === 403) verifyCurrentKey(true);
     }
   } catch (err) {
     els.aiTestResult.className = "inline-note is-err";
     els.aiTestResult.textContent = `Network error: ${err}`;
   } finally {
-    els.testAiBtn.disabled = false;
+    setBusy(els.testAiBtn, false);
   }
 });
 
 els.inspectBtn.addEventListener("click", async () => {
+  if (!requireUnlocked()) return;
   const urls = parseUrls();
   if (!urls.length) {
-    alert("Enter at least one Form URL.");
+    toast("Add at least one form URL.", "warn");
+    els.formUrls.focus();
     return;
   }
-  els.inspectBtn.disabled = true;
-  els.inspectBtn.textContent = "Inspecting...";
+  setBusy(els.inspectBtn, true, "Inspecting");
   switchTab("inspector", true);
   try {
     const res = await fetch("/api/inspect", {
@@ -1365,25 +1645,32 @@ els.inspectBtn.addEventListener("click", async () => {
     const data = await readJsonSafe(res);
     if (!res.ok || !data.ok) {
       if (res.status === 401 || res.status === 403) updateKeyUI(state.keyRecord, data.error);
-      alert(data.error || "Failed to inspect forms.");
+      toast(data.error || "Failed to inspect forms.", "error");
       return;
     }
     if (data.key) updateKeyUI(data.key);
     state.inspectedForms = data.forms || [];
     renderInspector(state.inspectedForms);
     updateDocumentTitle();
+    const okCount = state.inspectedForms.filter((f) => f && f.ok).length;
+    const badCount = state.inspectedForms.length - okCount;
+    toast(
+      badCount ? `Inspected ${okCount} form(s), ${badCount} failed.` : `Inspected ${okCount} form(s).`,
+      badCount ? "warn" : "ok"
+    );
   } catch (err) {
-    alert(`Error inspecting forms: ${err}`);
+    toast(`Error inspecting forms: ${err}`, "error");
   } finally {
-    els.inspectBtn.disabled = false;
-    els.inspectBtn.textContent = "Inspect";
+    setBusy(els.inspectBtn, false);
   }
 });
 
 els.previewBtn.addEventListener("click", async () => {
+  if (!requireUnlocked()) return;
   const urls = parseUrls();
   if (!urls.length) {
-    alert("Enter at least one Form URL.");
+    toast("Add at least one form URL.", "warn");
+    els.formUrls.focus();
     return;
   }
   const targetUrl = urls[0];
@@ -1395,8 +1682,7 @@ els.previewBtn.addEventListener("click", async () => {
   const previewSchedule = inspectedMatch
     ? buildRunOverridesSchedule(targetUrl, inspectedMatch.schema, previewCount, basePreviewOvr)
     : null;
-  els.previewBtn.disabled = true;
-  els.previewBtn.textContent = "Generating...";
+  setBusy(els.previewBtn, true, "Generating");
   switchTab("preview", true);
   try {
     const res = await fetch("/api/preview", {
@@ -1420,20 +1706,104 @@ els.previewBtn.addEventListener("click", async () => {
     }
     if (data.key) updateKeyUI(data.key);
     renderPreviews(data);
+    toast(`Generated ${data.previews.length} preview(s).`, "ok");
   } catch (err) {
-    alert(`Preview error: ${err}`);
+    toast(`Preview error: ${err}`, "error");
   } finally {
-    els.previewBtn.disabled = false;
-    els.previewBtn.textContent = "Preview AI";
+    setBusy(els.previewBtn, false);
   }
 });
 
-els.startBtn.addEventListener("click", async () => {
+function formatDuration(totalSec) {
+  if (totalSec < 60) return `${Math.max(5, Math.round(totalSec / 5) * 5)} sec`;
+  const mins = Math.round(totalSec / 60);
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+function buildRunSummary() {
   const urls = parseUrls();
-  if (!urls.length) {
-    alert("Enter at least one Form URL.");
+  const runsPerForm = Math.max(1, Math.min(2000, Number(els.runsPerForm.value || 1)));
+  const concurrency = Math.max(1, Math.min(8, Number(els.concurrency.value || 1)));
+  const delaySec = Math.max(0, Number(els.delaySeconds.value || 0));
+  const jitterSec = Math.max(0, Number(els.jitterSeconds.value || 0));
+  const batch = Math.max(1, Math.min(8, Number(els.batchSize.value || 4)));
+  const dryRun = els.dryRunToggle.checked;
+  const total = urls.length * runsPerForm;
+  const chunks = urls.length * Math.ceil(runsPerForm / batch);
+  // Rough planning estimate: ~6s per AI batch call plus inter-batch pacing for live runs.
+  const perChunkSec = 6 + (dryRun ? 0 : delaySec + jitterSec / 2);
+  const estSec = Math.ceil(chunks / Math.min(concurrency, chunks || 1)) * perChunkSec;
+  const providerOpt = els.aiProvider.selectedOptions?.[0];
+  const providerName = providerOpt ? providerOpt.textContent : els.aiProvider.value;
+  const model = els.aiModel.value.trim();
+  const poolCount = state.apiPool.filter((p) => p.enabled !== false).length;
+  return { urls, runsPerForm, concurrency, delaySec, jitterSec, dryRun, total, estSec, providerName, model, poolCount };
+}
+
+function openRunConfirm() {
+  const sum = buildRunSummary();
+  const ai =
+    els.aiProvider.value === "pool"
+      ? `${sum.providerName} · ${sum.poolCount} API(s)`
+      : `${sum.providerName}${sum.model ? ` · ${sum.model}` : ""}`;
+  const rows = [
+    ["Mode", sum.dryRun ? "Dry run (nothing submitted)" : "Live submissions"],
+    ["Forms", String(sum.urls.length)],
+    ["Runs per form", String(sum.runsPerForm)],
+    ["Total responses", String(sum.total)],
+    ["Workers", String(sum.concurrency)],
+    ["AI", ai],
+    ["Pacing", sum.dryRun ? "Skipped in dry run" : `${sum.delaySec}s delay + up to ${sum.jitterSec}s jitter`],
+    ["Estimated time", `~${formatDuration(sum.estSec)}`],
+  ];
+  els.runConfirmSummary.innerHTML = rows
+    .map(([k, v]) => `<div class="summary-row"><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`)
+    .join("");
+  els.runConfirmBadge.className = `pill ${sum.dryRun ? "pill-ok" : "pill-warn"}`;
+  els.runConfirmBadge.textContent = sum.dryRun ? "Dry run" : "Live";
+  els.runConfirmTitle.textContent = sum.dryRun ? "Start dry run?" : "Start live run?";
+  els.runConfirmSub.textContent = sum.dryRun
+    ? "Responses are generated and validated, but not submitted."
+    : "Responses will be submitted to the target form(s).";
+  els.runConfirmBtn.textContent = sum.dryRun ? "Start dry run" : `Submit ${sum.total} response(s)`;
+  els.runConfirmBtn.classList.toggle("is-live", !sum.dryRun);
+
+  const keyRec = state.keyRecord;
+  const remaining = keyRec && keyRec.max_runs > 0 ? keyRec.max_runs - Number(keyRec.runs_used || 0) : Infinity;
+  const warnings = [];
+  if (!sum.dryRun && sum.total >= 100) warnings.push(`This is a large live job (${sum.total} responses).`);
+  if (sum.total > remaining) warnings.push(`Your key has ${remaining} run(s) left; the job may stop early.`);
+  els.runConfirmWarn.textContent = warnings.join(" ");
+  els.runConfirmWarn.classList.toggle("hidden", !warnings.length);
+
+  if (typeof els.runConfirmDialog.showModal === "function") {
+    els.runConfirmDialog.returnValue = "";
+    els.runConfirmDialog.showModal();
+  } else if (window.confirm(`${els.runConfirmTitle.textContent} ${sum.total} response(s).`)) {
+    startRun();
+  }
+}
+
+els.runConfirmDialog?.addEventListener("close", () => {
+  if (els.runConfirmDialog.returnValue === "confirm") startRun();
+});
+
+els.startBtn.addEventListener("click", () => {
+  if (!requireUnlocked()) return;
+  if (!parseUrls().length) {
+    toast("Add at least one form URL.", "warn");
+    els.formUrls.focus();
     return;
   }
+  openRunConfirm();
+});
+
+async function startRun() {
+  const urls = parseUrls();
+  if (!urls.length) return;
 
   const runsPerForm = Math.max(1, Math.min(2000, Number(els.runsPerForm.value || 1)));
   const concurrency = Math.max(1, Math.min(8, Number(els.concurrency.value || 1)));
@@ -1457,6 +1827,7 @@ els.startBtn.addEventListener("click", async () => {
   els.exportJsonBtn.disabled = true;
   els.exportCsvBtn.disabled = true;
   setRunningState(true);
+  updateMiniProgress(0, totalTarget, dryRun ? "Dry run" : "Submitting");
   switchTab("runner", true);
 
   let completed = 0;
@@ -1471,6 +1842,7 @@ els.startBtn.addEventListener("click", async () => {
     els.jobSuccessCount.textContent = String(succeeded);
     els.jobFailCount.textContent = String(failed);
     updateDocumentTitle(`${completed}/${totalTarget}`);
+    updateMiniProgress(completed, totalTarget);
     if (state.runRecords.length > 0) {
       els.exportJsonBtn.disabled = false;
       els.exportCsvBtn.disabled = false;
@@ -1733,11 +2105,16 @@ els.startBtn.addEventListener("click", async () => {
 
     els.jobStatus.textContent = state.stopRequested ? "stopped" : "completed";
     appendLog("info", `Finished (${els.jobStatus.textContent}): ${succeeded} ok, ${failed} failed.`);
+    toast(
+      `${state.stopRequested ? "Run stopped" : "Run complete"}: ${succeeded} ok, ${failed} failed.`,
+      failed && !succeeded ? "error" : failed ? "warn" : "ok",
+      6000
+    );
   } finally {
     setRunningState(false);
     updateProgressUI();
   }
-});
+}
 
 els.stopBtn.addEventListener("click", () => {
   state.stopRequested = true;
@@ -1796,4 +2173,6 @@ els.exportCsvBtn.addEventListener("click", () => {
   downloadBlob(`gform-results-${Date.now()}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
 });
 
+updateDryRunUI();
+applyLockState();
 initBackend();
