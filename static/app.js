@@ -143,6 +143,22 @@ function authHeaders(extra = {}) {
   return headers;
 }
 
+async function readJsonSafe(res) {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 180);
+    return {
+      ok: false,
+      _nonJson: true,
+      error: snippet
+        ? `Server returned non-JSON HTTP ${res.status}: ${snippet}`
+        : `Server returned empty HTTP ${res.status} response.`,
+    };
+  }
+}
+
 function showHero() {
   els.workspaceMain.classList.add("hidden");
   els.heroSection.classList.remove("hidden");
@@ -216,7 +232,7 @@ async function verifyCurrentKey(silent = false) {
   }
   try {
     const res = await fetch("/api/keys/status", { headers: authHeaders() });
-    const data = await res.json();
+    const data = await readJsonSafe(res);
     if (!res.ok || !data.ok) {
       updateKeyUI(null, data.error || "Invalid key.");
       return false;
@@ -380,7 +396,7 @@ function renderPoolRows() {
           headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(state.apiPool[idx]),
         });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         els.aiTestResult.className = `inline-note ${data.ok ? "is-ok" : "is-err"}`;
         els.aiTestResult.textContent = data.ok
           ? `Connected: ${data.provider} (${data.model})`
@@ -444,8 +460,11 @@ async function initBackend() {
   initTheme();
   try {
     const [provRes, healthRes] = await Promise.all([fetch("/api/providers"), fetch("/api/health")]);
-    const data = await provRes.json();
-    const health = await healthRes.json();
+    const [data, health] = await Promise.all([readJsonSafe(provRes), readJsonSafe(healthRes)]);
+    if (!provRes.ok || !healthRes.ok || !Array.isArray(data.providers)) {
+      setHealth(false, "Offline");
+      return;
+    }
     state.providers = data.providers || [];
     state.ollamaModels = data.ollama_models || [];
 
@@ -796,8 +815,8 @@ els.requestKeyBtn.addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ label: els.requestKeyLabel.value.trim() }),
     });
-    const data = await res.json();
-    if (!data.ok) {
+    const data = await readJsonSafe(res);
+    if (!res.ok || !data.ok) {
       els.generatedKeyBox.className = "inline-note is-err";
       els.generatedKeyBox.textContent = data.error || "Could not request key.";
       els.generatedKeyBox.classList.remove("hidden");
@@ -876,8 +895,8 @@ els.testAiBtn.addEventListener("click", async () => {
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(getAiPayload()),
     });
-    const data = await res.json();
-    if (data.ok) {
+    const data = await readJsonSafe(res);
+    if (res.ok && data.ok) {
       els.aiTestResult.className = "inline-note is-ok";
       const details = Array.isArray(data.results)
         ? " · " + data.results.map((r) => `${r.name}: ${r.ok ? "ok" : "fail"}`).join(", ")
@@ -911,8 +930,8 @@ els.inspectBtn.addEventListener("click", async () => {
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ urls }),
     });
-    const data = await res.json();
-    if (!data.ok) {
+    const data = await readJsonSafe(res);
+    if (!res.ok || !data.ok) {
       if (res.status === 401 || res.status === 403) updateKeyUI(state.keyRecord, data.error);
       alert(data.error || "Failed to inspect forms.");
       return;
@@ -950,8 +969,8 @@ els.previewBtn.addEventListener("click", async () => {
         ai: getAiPayload(),
       }),
     });
-    const data = await res.json();
-    if (!data.ok) {
+    const data = await readJsonSafe(res);
+    if (!res.ok || !data.ok) {
       if (res.status === 401 || res.status === 403) updateKeyUI(state.keyRecord, data.error);
       els.previewEmpty.classList.add("hidden");
       els.previewContent.innerHTML = `<div class="banner banner-err">${esc(data.error)}</div>`;
@@ -1021,8 +1040,8 @@ els.startBtn.addEventListener("click", async () => {
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ urls }),
     });
-    const inspData = await inspRes.json();
-    if (!inspData.ok) {
+    const inspData = await readJsonSafe(inspRes);
+    if (!inspRes.ok || !inspData.ok) {
       appendLog("error", inspData.error || "Failed to inspect forms.");
       if (inspRes.status === 401 || inspRes.status === 403) {
         updateKeyUI(state.keyRecord, inspData.error);
@@ -1131,31 +1150,100 @@ els.startBtn.addEventListener("click", async () => {
           const ctrl = new AbortController();
           state.abortControllers.push(ctrl);
 
-          try {
-            const res = await fetch("/api/run-chunk", {
-              method: "POST",
-              headers: authHeaders({ "Content-Type": "application/json" }),
-              signal: ctrl.signal,
-              body: JSON.stringify({
-                url: task.url,
-                form_index: task.formIndex,
-                schema: task.schema,
-                count: task.count,
-                start_run_index: task.startRunIndex,
-                dry_run: dryRun,
-                user_input: els.userInput.value,
-                overrides: task.overrides,
-                ai: aiPayload,
-              }),
-            });
-            const data = await res.json();
-            if (!res.ok || !data.ok) {
-              appendLog("error", `[Runs #${task.startRunIndex}..#${task.startRunIndex + task.count - 1}] ${data.error || "Chunk error"}`);
-              if (res.status === 401 || res.status === 403) {
-                state.stopRequested = true;
-                updateKeyUI(state.keyRecord, data.error);
-                verifyCurrentKey(true);
+          const maxChunkAttempts = 2;
+          let aborted = false;
+          for (let attempt = 1; attempt <= maxChunkAttempts && !state.stopRequested; attempt++) {
+            try {
+              const res = await fetch("/api/run-chunk", {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                signal: ctrl.signal,
+                body: JSON.stringify({
+                  url: task.url,
+                  form_index: task.formIndex,
+                  schema: task.schema,
+                  count: task.count,
+                  start_run_index: task.startRunIndex,
+                  dry_run: dryRun,
+                  user_input: els.userInput.value,
+                  overrides: task.overrides,
+                  ai: aiPayload,
+                }),
+              });
+              const data = await readJsonSafe(res);
+              const isTransientHttp =
+                res.status === 502 || res.status === 503 || res.status === 504 || Boolean(data._nonJson);
+              if ((!res.ok || !data.ok) && isTransientHttp && attempt < maxChunkAttempts && !state.stopRequested) {
+                appendLog(
+                  "warn",
+                  `[Runs #${task.startRunIndex}..#${task.startRunIndex + task.count - 1}] Transient gateway response (HTTP ${res.status}); retrying once...`
+                );
+                await sleepAbortable(1500 + Math.round(Math.random() * 2000), ctrl.signal);
+                continue;
               }
+              if (!res.ok || !data.ok) {
+                appendLog("error", `[Runs #${task.startRunIndex}..#${task.startRunIndex + task.count - 1}] ${data.error || "Chunk error"}`);
+                if (res.status === 401 || res.status === 403) {
+                  state.stopRequested = true;
+                  updateKeyUI(state.keyRecord, data.error);
+                  verifyCurrentKey(true);
+                }
+                for (let i = 0; i < task.count; i++) {
+                  const rec = {
+                    run_index: task.startRunIndex + i,
+                    form_index: task.formIndex,
+                    form_url: task.url,
+                    form_title: task.schema.title,
+                    status: "failed",
+                    provider: aiPayload.provider,
+                    model: aiPayload.model || "auto",
+                    is_ai: false,
+                    page_history: [],
+                    readable_answers: {},
+                    raw_tuples: [],
+                    message: data.error || "Request failed",
+                    errors: [data.error || "Request failed"],
+                  };
+                  state.runRecords.push(rec);
+                  appendRunRecord(rec);
+                  completed++;
+                  failed++;
+                }
+                updateProgressUI();
+                break;
+              }
+
+              if (data.key) updateKeyUI(data.key);
+              if (Array.isArray(data.notes)) {
+                data.notes.forEach((n) => appendLog("warn", n));
+              }
+              for (const rec of data.records || []) {
+                state.runRecords.push(rec);
+                appendRunRecord(rec);
+                completed++;
+                if (rec.status === "submitted" || rec.status === "preview") {
+                  succeeded++;
+                } else {
+                  failed++;
+                }
+              }
+              if (data.halted) {
+                haltedForms.add(task.formIndex);
+                appendLog("warn", `[Form ${task.formIndex}] Halted remaining batches due to target block.`);
+              }
+              updateProgressUI();
+              break;
+            } catch (err) {
+              if (err.name === "AbortError") {
+                aborted = true;
+                break;
+              }
+              if (attempt < maxChunkAttempts && !state.stopRequested) {
+                appendLog("warn", `[Runs #${task.startRunIndex}] Transient network error (${err}); retrying once...`);
+                await sleepAbortable(1500 + Math.round(Math.random() * 2000), ctrl.signal);
+                continue;
+              }
+              appendLog("error", `[Runs #${task.startRunIndex}] Network error: ${err}`);
               for (let i = 0; i < task.count; i++) {
                 const rec = {
                   run_index: task.startRunIndex + i,
@@ -1169,8 +1257,8 @@ els.startBtn.addEventListener("click", async () => {
                   page_history: [],
                   readable_answers: {},
                   raw_tuples: [],
-                  message: data.error || "Request failed",
-                  errors: [data.error || "Request failed"],
+                  message: String(err),
+                  errors: [String(err)],
                 };
                 state.runRecords.push(rec);
                 appendRunRecord(rec);
@@ -1178,54 +1266,9 @@ els.startBtn.addEventListener("click", async () => {
                 failed++;
               }
               updateProgressUI();
-              continue;
             }
-
-            if (data.key) updateKeyUI(data.key);
-            if (Array.isArray(data.notes)) {
-              data.notes.forEach((n) => appendLog("warn", n));
-            }
-            for (const rec of data.records || []) {
-              state.runRecords.push(rec);
-              appendRunRecord(rec);
-              completed++;
-              if (rec.status === "submitted" || rec.status === "preview") {
-                succeeded++;
-              } else {
-                failed++;
-              }
-            }
-            if (data.halted) {
-              haltedForms.add(task.formIndex);
-              appendLog("warn", `[Form ${task.formIndex}] Halted remaining batches due to target block.`);
-            }
-            updateProgressUI();
-          } catch (err) {
-            if (err.name === "AbortError") break;
-            appendLog("error", `[Runs #${task.startRunIndex}] Network error: ${err}`);
-            for (let i = 0; i < task.count; i++) {
-              const rec = {
-                run_index: task.startRunIndex + i,
-                form_index: task.formIndex,
-                form_url: task.url,
-                form_title: task.schema.title,
-                status: "failed",
-                provider: aiPayload.provider,
-                model: aiPayload.model || "auto",
-                is_ai: false,
-                page_history: [],
-                readable_answers: {},
-                raw_tuples: [],
-                message: String(err),
-                errors: [String(err)],
-              };
-              state.runRecords.push(rec);
-              appendRunRecord(rec);
-              completed++;
-              failed++;
-            }
-            updateProgressUI();
           }
+          if (aborted) break;
 
           if (!dryRun && !state.stopRequested && (delaySec > 0 || jitterSec > 0)) {
             const waitMs = Math.round((delaySec + Math.random() * jitterSec) * 1000);

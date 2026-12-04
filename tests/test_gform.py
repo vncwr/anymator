@@ -630,6 +630,186 @@ class TestAIEngineHelpers(unittest.TestCase):
         self.assertEqual({r["entry.201"] for r in fb_rows}, {"DCS", "DBM", "CCJE", "DGTT", "DIT"})
         self.assertTrue(all(r["entry.204"] in ("Custom Dept A", "Custom Dept B") for r in fb_rows))
 
+    def test_malformed_llm_object_json_repair(self) -> None:
+        # Exact broken outputs emitted by DevToolbox Llama 3.2 3B in production logs
+        raw_missing_quote_eof = '{"f0": "4", "f1": "4", "f2": "4", "f3": "4", "f4": "4", "f5": "2", "f6": "2", "f7": "2", "f8": "2", "f9": "2}'
+        parsed = extract_json_payload(raw_missing_quote_eof)
+        self.assertIsInstance(parsed, dict)
+        self.assertEqual(len(parsed), 10)
+        self.assertEqual(parsed["f9"], "2")
+
+        raw_missing_quote_mid = '{"f0": "4", "f1": "2, "f2": "3"}'
+        parsed_mid = extract_json_payload(raw_missing_quote_mid)
+        self.assertEqual(parsed_mid, {"f0": "4", "f1": "2", "f2": "3"})
+
+        raw_unclosed_trunc = '{"f0": "4", "f1": "tru'
+        self.assertEqual(extract_json_payload(raw_unclosed_trunc), {"f0": "4", "f1": "tru"})
+
+        raw_mid_key_cut = '{"f0": "4", "f1": '
+        self.assertEqual(extract_json_payload(raw_mid_key_cut), {"f0": "4"})
+
+        raw_inner_brace = '{"f0": "hello {world}", "f1": "2}'
+        self.assertEqual(extract_json_payload(raw_inner_brace), {"f0": "hello {world}", "f1": "2"})
+
+    def test_compact_grid_row_questions_preserve_row_labels(self) -> None:
+        from gform.ai_engine import _compact_fields_payload
+        from gform.schema import FormField, FormOption
+
+        long_hdr = (
+            "Part III. Security Experiences and Incidents Tick (✓) Yes or No to tell us if any of these things "
+            "have happened to you while using the NEMSU-Cantilan E-Learning Platform."
+        )
+        f1 = FormField(
+            entry_id="1001",
+            key="entry.1001",
+            title=long_hdr,
+            row_label="Has anyone else ever logged into your e-learning account?",
+            raw_type=RawItemType.GRID,
+            section_title="Part III. Security Experiences and Incidents",
+            options=[FormOption(label="Yes"), FormOption(label="No")],
+        )
+        f2 = FormField(
+            entry_id="1002",
+            key="entry.1002",
+            title="Untitled",
+            row_label="Protect: Ensure strong passwords and 2FA.",
+            raw_type=RawItemType.GRID,
+            section_title="Section 1",
+            options=[FormOption(label="4 - Always"), FormOption(label="1 - Never")],
+        )
+        schema = FormSchema(
+            source_url="https://docs.google.com/forms/d/e/grid/viewform",
+            resolved_url="https://docs.google.com/forms/d/e/grid/viewform",
+            view_url="https://docs.google.com/forms/d/e/grid/viewform",
+            post_url="https://docs.google.com/forms/d/e/grid/formResponse",
+            title="Grid Compact Test",
+            description=None,
+            confirmation_message=None,
+            email_mode=EmailMode.NONE,
+            fbzx="1",
+            fvv="1",
+            partial_response="[]",
+            pages=[],
+            fields=[f1, f2],
+        )
+        _, compact_fields, _ = _compact_fields_payload(schema, schema.fields, dedupe_options=False)
+        self.assertIn("Has anyone else ever logged into your e-learning account?", compact_fields[0]["q"])
+        self.assertEqual(compact_fields[1]["q"], "Protect: Ensure strong passwords and 2FA.")
+
+    def test_large_83_field_auto_cascade_skips_pollinations_and_retries_devtoolbox(self) -> None:
+        import gform.ai_engine as ai_eng
+
+        ai_eng._POLLINATIONS_NEXT_READY_AT = 0.0
+        self.addCleanup(setattr, ai_eng, "_POLLINATIONS_NEXT_READY_AT", 0.0)
+        raw_items = [
+            [
+                i + 1,
+                f"Security check item #{i + 1}",
+                None,
+                2,
+                [[10000 + i, [["4 - Always", None, None, None, 0], ["3 - Often", None, None, None, 0]], 1]],
+            ]
+            for i in range(83)
+        ]
+        data = [None, [None, raw_items, None, None, None, None, None, None, "83-Field Cyber Posture Survey"]]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/large83/viewform",
+            "https://docs.google.com/forms/d/e/large83/viewform",
+            _wrap_fb_html(data),
+        )
+        self.assertEqual(len(schema.fields), 83)
+
+        import threading
+
+        invoked_providers: list[str] = []
+        slice_lock = threading.Lock()
+        slice_attempts = {"n": 0}
+
+        def fake_invoke(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            with slice_lock:
+                invoked_providers.append(provider_id)
+                if provider_id == "devtoolbox":
+                    slice_attempts["n"] += 1
+                    cur = slice_attempts["n"]
+                else:
+                    cur = 0
+            if provider_id == "devtoolbox":
+                # Simulate transient 429 on first slice call, plus broken trailing quote output
+                if cur == 1:
+                    raise AIProviderError("DevToolbox AI rate limit reached.", retry_after=1.2, rate_limited=True)
+                keys = [f"f{k}" for k in range(12) if f'"f{k}"' in usr_m]
+                pairs = [f'"{k}": "4"' for k in keys[:-1]] + [f'"{keys[-1]}": "3']
+                return "{" + ", ".join(pairs) + "}", "devtoolbox", "llama-3.2-3b-instruct"
+            raise AssertionError(f"Unexpected provider {provider_id} called for 83-field anonymous auto cascade")
+
+        with patch.dict(os.environ, {"VERCEL": "1"}, clear=False), patch(
+            "gform.ai_engine._invoke_single_provider", side_effect=fake_invoke
+        ), patch("gform.ai_engine._sleep_cooperative"):
+            res = generate_answer_batch(
+                schema,
+                "Balanced NEMSU students",
+                1,
+                AIConfig(provider="auto"),
+                start_run_index=1,
+            )
+
+        self.assertNotIn("pollinations", invoked_providers)
+        self.assertEqual(res.provider_used, "devtoolbox")
+        self.assertEqual(len(res.answers_list), 1)
+        self.assertEqual(len(res.answers_list[0]), 83)
+        tuples, _, _ = build_submission_payload(schema, res.answers_list[0])
+        self.assertEqual(len([k for k, _ in tuples if k.startswith("entry.")]), 83)
+
+    def test_pollinations_payload_guard_and_single_cascade_attempt(self) -> None:
+        import gform.ai_engine as ai_eng
+        from gform.ai_engine import _call_pollinations, _set_pollinations_cooldown
+
+        ai_eng._POLLINATIONS_NEXT_READY_AT = 0.0
+        self.addCleanup(setattr, ai_eng, "_POLLINATIONS_NEXT_READY_AT", 0.0)
+
+        _set_pollinations_cooldown(45.0)
+        # Huge payload (>3.3KB) must fail immediately WITHOUT waiting 45s or sending HTTP
+        start = time.monotonic()
+        with self.assertRaises(AIProviderError) as ctx:
+            _call_pollinations("sys", "x" * 4000, "openai-fast", "", wait_for_cooldown=True)
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertFalse(ctx.exception.rate_limited)
+
+        # Small form on auto cascade with active cooldown on Vercel skips Pollinations cleanly (0 attempts)
+        data = [None, [None, [[1, "Name", None, 0, [[111, None, 1]]]], None, None, None, None, None, None, "Small"]]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/small/viewform",
+            "https://docs.google.com/forms/d/e/small/viewform",
+            _wrap_fb_html(data),
+        )
+        seen_cooldown: list[str] = []
+
+        def fake_fail_cooldown(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            seen_cooldown.append(provider_id)
+            raise AIProviderError(f"{provider_id} failed", rate_limited=False)
+
+        with patch.dict(os.environ, {"VERCEL": "1"}, clear=False), patch(
+            "gform.ai_engine._invoke_single_provider", side_effect=fake_fail_cooldown
+        ), patch("gform.ai_engine._sleep_cooperative"):
+            with self.assertRaises(AIProviderError):
+                generate_answer_batch(schema, "Test", 1, AIConfig(provider="auto"))
+        self.assertEqual(seen_cooldown.count("pollinations"), 0)
+
+        # When Pollinations cooldown is 0, auto cascade calls pollinations at most ONCE (no duplicate)
+        ai_eng._POLLINATIONS_NEXT_READY_AT = 0.0
+        seen: list[str] = []
+
+        def fake_fail(provider_id, sys_m, usr_m, cfg, wait_for_cooldown=True, stop_check=None):
+            seen.append(provider_id)
+            raise AIProviderError(f"{provider_id} failed", rate_limited=False)
+
+        with patch.dict(os.environ, {"VERCEL": "1"}, clear=False), patch(
+            "gform.ai_engine._invoke_single_provider", side_effect=fake_fail
+        ), patch("gform.ai_engine._sleep_cooperative"):
+            with self.assertRaises(AIProviderError):
+                generate_answer_batch(schema, "Test", 1, AIConfig(provider="auto"))
+        self.assertEqual(seen.count("pollinations"), 1)
+
 
 class TestWebAPIAndLiveForms(unittest.TestCase):
     def test_flask_api_dry_run_job_and_export(self) -> None:
@@ -1037,6 +1217,25 @@ class TestAuthAdminAndVercel(unittest.TestCase):
                 web_app._load_dotenv(env_path)
                 self.assertEqual(os.environ.get("GFORM_TEST_A"), "hello_world")
                 self.assertEqual(os.environ.get("GFORM_TEST_B"), "already_set")
+
+    def test_api_unexpected_error_returns_json_never_html(self) -> None:
+        raw_key, _, _ = _use_isolated_auth(self)
+        client = web_app.app.test_client()
+        orig_prop = web_app.app.config.get("PROPAGATE_EXCEPTIONS")
+        web_app.app.config["PROPAGATE_EXCEPTIONS"] = False
+        try:
+            with patch.object(web_app.auth_manager, "authorize_request", side_effect=RuntimeError("boom")):
+                res = client.post(
+                    "/api/inspect",
+                    headers={"X-Access-Key": raw_key},
+                    json={"urls": ["https://docs.google.com/forms/d/e/x/viewform"]},
+                )
+        finally:
+            web_app.app.config["PROPAGATE_EXCEPTIONS"] = orig_prop
+        self.assertEqual(res.status_code, 500)
+        self.assertTrue(res.is_json)
+        self.assertEqual(res.get_json()["ok"], False)
+        self.assertIn("boom", res.get_json()["error"])
 
 
 if __name__ == "__main__":

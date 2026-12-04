@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -198,8 +200,113 @@ def _get_pollinations_wait() -> float:
         return max(0.0, _POLLINATIONS_NEXT_READY_AT - time.monotonic())
 
 
+def _repair_json_object(fragment: str) -> dict[str, Any] | None:
+    """Recover a JSON object when small models drop a closing quote/brace or truncate trailing entries."""
+    s = fragment.strip()
+    if not s.startswith("{"):
+        return None
+
+    def _try_load(cand: str) -> dict[str, Any] | None:
+        cleaned = re.sub(r",(\s*[}\]])", r"\1", cand.strip())
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict) and obj:
+                return obj
+        except json.JSONDecodeError:
+            pass
+        return None
+
+    # Pass 1: Walk string/container state to detect missing EOF string/brace closure or truncation point
+    stack: list[str] = []
+    in_str = False
+    escape = False
+    str_start = -1
+    last_top_kv_end = -1
+
+    for i, ch in enumerate(s):
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+
+        if ch == '"':
+            in_str = True
+            str_start = i
+        elif ch == "{":
+            stack.append("{")
+        elif ch == "[":
+            stack.append("[")
+        elif ch == "}" and stack and stack[-1] == "{":
+            stack.pop()
+            if not stack:
+                # Reached end of balanced top-level object
+                res = _try_load(s[: i + 1])
+                if res is not None:
+                    return res
+                break
+            elif len(stack) == 1:
+                last_top_kv_end = i + 1
+        elif ch == "]" and stack and stack[-1] == "[":
+            stack.pop()
+            if len(stack) == 1:
+                last_top_kv_end = i + 1
+        elif ch == "," and len(stack) == 1:
+            last_top_kv_end = i
+
+    closer = "".join("}" if c == "{" else "]" for c in reversed(stack))
+
+    # Case A: Unclosed string reached EOF (e.g., `{"f0": "4", ..., "f9": "2}` or `"f9": "2`)
+    if in_str and str_start >= 0:
+        tail = s[str_start + 1 :]
+        m_brace = re.match(r'^([^\r\n{}[\]"]*?)(\s*[}\]]+\s*)$', tail)
+        if m_brace:
+            insert_at = str_start + 1 + len(m_brace.group(1))
+            res = _try_load(s[:insert_at] + '"' + s[insert_at:])
+            if res is not None:
+                return res
+        # Close trailing backslash escape if cut mid-escape, then close string + open containers
+        base = s[:-1] if escape else s
+        res = _try_load(base + '"' + closer)
+        if res is not None:
+            return res
+
+    # Case B: Missing closing quote before comma + next quoted key (e.g., `"f5": "2, "f6": "3"`)
+    fixed_mid = re.sub(
+        r'(:\s*"[^"\r\n\\,{}[\]]*?)(\s*,\s*"[A-Za-z0-9_.-]+"\s*:)',
+        r'\1"\2',
+        s,
+    )
+    fixed_end = re.sub(r'(:\s*"[^"\r\n\\{}[\]]*?)(\s*[}\]]\s*)$', r'\1"\2', fixed_mid)
+    for cand in (fixed_end, fixed_mid):
+        res = _try_load(cand)
+        if res is not None:
+            return res
+        if closer:
+            res = _try_load(cand + closer)
+            if res is not None:
+                return res
+
+    # Case C: Balanced container missing outer closing brace/bracket or trailing comma (`{"f0": "4", `)
+    if stack:
+        res = _try_load(re.sub(r",\s*$", "", s) + closer)
+        if res is not None:
+            return res
+
+    # Case D: Truncated mid-key or mid-value — keep all complete top-level key-value pairs before cut
+    if last_top_kv_end > 0:
+        res = _try_load(s[:last_top_kv_end].rstrip().rstrip(",") + "}")
+        if res is not None:
+            return res
+
+    return None
+
+
 def extract_json_payload(raw_text: Any) -> Any:
-    """Extract JSON object/array from LLM text, recovering complete objects from truncated arrays."""
+    """Extract JSON object/array from LLM text, recovering complete objects from truncated arrays or objects."""
     if isinstance(raw_text, (dict, list)):
         return raw_text
     if not isinstance(raw_text, str):
@@ -234,8 +341,10 @@ def extract_json_payload(raw_text: Any) -> Any:
                             break
                     if recovered:
                         return recovered
-                # Do not fall into inner `[` values inside an unclosed top-level `{ ... }` object
                 if ch == "{":
+                    repaired = _repair_json_object(text[idx:])
+                    if repaired is not None:
+                        return repaired
                     break
     raise AIProviderError(f"Could not parse JSON from AI output: {text[:240]}")
 
@@ -293,7 +402,17 @@ def _compact_fields_payload(
         elif f.raw_type == RawItemType.TIME and f.is_duration:
             short_t = "dur"
 
-        q_text = f.row_label if (f.row_label and f.title == f.section_title) else f.display_title
+        if f.row_label:
+            raw_t = (f.title or "").strip()
+            sec_t = (f.section_title or "").strip()
+            if not raw_t or raw_t == sec_t or raw_t.lower().startswith("untitled"):
+                q_text = f.row_label
+            elif len(raw_t) > 48:
+                q_text = f"{raw_t[:36].rstrip()} — {f.row_label}"
+            else:
+                q_text = f.display_title
+        else:
+            q_text = f.display_title
         spec: dict[str, Any] = {
             "k": alias,
             "q": q_text[:160],
@@ -857,6 +976,10 @@ def _normalize_batch_response(
     return normalized_items[:expected_count]
 
 
+_POLLINATIONS_ANON_MAX_BYTES = 3300
+_DEVTOOLBOX_SLICE_SIZE = 12
+
+
 def _call_pollinations(
     system_msg: str,
     user_msg: str,
@@ -880,20 +1003,31 @@ def _call_pollinations(
             ],
             "temperature": 0.85,
         }
-        with httpx.Client(timeout=45.0) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            if resp.status_code in (402, 429):
-                raise AIProviderError(
-                    f"Pollinations API returned HTTP {resp.status_code}: {resp.text[:200]}",
-                    rate_limited=True,
-                )
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"], chosen_model
+        try:
+            with httpx.Client(timeout=40.0) as client:
+                resp = client.post(url, headers=headers, json=payload)
+        except httpx.HTTPError as exc:
+            raise AIProviderError(f"Pollinations network/timeout error: {exc}", rate_limited=False) from exc
+        if resp.status_code in (402, 429):
+            raise AIProviderError(
+                f"Pollinations API returned HTTP {resp.status_code}: {resp.text[:200]}",
+                rate_limited=True,
+            )
+        if resp.status_code >= 400:
+            raise AIProviderError(f"Pollinations HTTP {resp.status_code}: {resp.text[:200]}")
+        data = resp.json()
+        return data["choices"][0]["message"]["content"], chosen_model
+
+    approx_bytes = len(system_msg.encode("utf-8")) + len(user_msg.encode("utf-8"))
+    if approx_bytes > _POLLINATIONS_ANON_MAX_BYTES:
+        raise AIProviderError(
+            f"Pollinations anonymous prompt exceeded payload size limit (~{approx_bytes}B > {_POLLINATIONS_ANON_MAX_BYTES}B).",
+            rate_limited=False,
+        )
 
     wait_s = _get_pollinations_wait()
     if wait_s > 0:
-        if not wait_for_cooldown:
+        if not wait_for_cooldown or (os.environ.get("VERCEL") and wait_s > 4.0):
             raise AIProviderError(
                 f"Pollinations free IP cooldown active ({wait_s:.0f}s remaining).",
                 retry_after=wait_s,
@@ -913,32 +1047,36 @@ def _call_pollinations(
         ],
         "seed": random.randint(1, 999_999),
     }
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post("https://text.pollinations.ai/", json=payload)
-        if resp.status_code == 413:
-            raise AIProviderError(
-                "Pollinations anonymous prompt exceeded payload size limit (413).",
-                rate_limited=False,
-            )
-        if resp.status_code in (402, 429):
-            retry_after = 45.0
-            try:
-                err = resp.json().get("error", {})
-                msg = str(err.get("message", resp.text))
-                m = re.search(r"(\d+)\s*s", msg)
-                if m:
-                    retry_after = float(m.group(1)) + 1.0
-            except Exception:
-                msg = resp.text[:200]
-            _set_pollinations_cooldown(retry_after)
-            raise AIProviderError(
-                f"Pollinations free limit reached: {msg}",
-                retry_after=retry_after,
-                rate_limited=True,
-            )
-        resp.raise_for_status()
-        _set_pollinations_cooldown(46.0)
-        return resp.text, payload["model"]
+    try:
+        with httpx.Client(timeout=35.0) as client:
+            resp = client.post("https://text.pollinations.ai/", json=payload)
+    except httpx.HTTPError as exc:
+        raise AIProviderError(f"Pollinations network/timeout error: {exc}", rate_limited=False) from exc
+    if resp.status_code == 413:
+        raise AIProviderError(
+            "Pollinations anonymous prompt exceeded payload size limit (413).",
+            rate_limited=False,
+        )
+    if resp.status_code in (402, 429):
+        retry_after = 45.0
+        try:
+            err = resp.json().get("error", {})
+            msg = str(err.get("message", resp.text))
+            m = re.search(r"(\d+)\s*s", msg)
+            if m:
+                retry_after = float(m.group(1)) + 1.0
+        except Exception:
+            msg = resp.text[:200]
+        _set_pollinations_cooldown(retry_after)
+        raise AIProviderError(
+            f"Pollinations free limit reached: {msg[:180]}",
+            retry_after=retry_after,
+            rate_limited=True,
+        )
+    if resp.status_code >= 400:
+        raise AIProviderError(f"Pollinations HTTP {resp.status_code}: {resp.text[:180]}")
+    _set_pollinations_cooldown(46.0)
+    return resp.text, payload["model"]
 
 
 def _call_devtoolbox(system_msg: str, user_msg: str, model: str) -> tuple[Any, str]:
@@ -947,16 +1085,23 @@ def _call_devtoolbox(system_msg: str, user_msg: str, model: str) -> tuple[Any, s
         f"{system_msg}\n\n{user_msg}\n\n"
         "CRITICAL: Output ONLY raw JSON ({...} or [...]). Never write Python, JS, or markdown."
     )
-    with httpx.Client(timeout=35.0) as client:
-        resp = client.post(
-            "https://devtoolbox-api.devtoolbox-api.workers.dev/ai/generate",
-            json={"prompt": combined_prompt},
-        )
-        if resp.status_code == 429:
-            raise AIProviderError("DevToolbox AI rate limit reached.", retry_after=10.0, rate_limited=True)
-        resp.raise_for_status()
-        data = resp.json()
-        return data.get("response", ""), str(data.get("model") or chosen_model)
+    try:
+        with httpx.Client(timeout=25.0) as client:
+            resp = client.post(
+                "https://devtoolbox-api.devtoolbox-api.workers.dev/ai/generate",
+                json={"prompt": combined_prompt},
+            )
+    except httpx.HTTPError as exc:
+        raise AIProviderError(f"DevToolbox network/timeout error: {exc}", rate_limited=False) from exc
+    if resp.status_code == 429:
+        wait_s = _parse_retry_after(resp, resp.text, default_wait=3.0)
+        raise AIProviderError("DevToolbox AI rate limit reached.", retry_after=wait_s, rate_limited=True)
+    if resp.status_code >= 500:
+        raise AIProviderError(f"DevToolbox temporary server error ({resp.status_code}).", retry_after=2.0)
+    if resp.status_code >= 400:
+        raise AIProviderError(f"DevToolbox HTTP {resp.status_code}: {resp.text[:180]}")
+    data = resp.json()
+    return data.get("response", ""), str(data.get("model") or chosen_model)
 
 
 def _parse_retry_after(resp: httpx.Response, body_text: str, default_wait: float = 10.0) -> float:
@@ -1251,6 +1396,107 @@ def recommended_batch_size(schema: FormSchema, config: AIConfig) -> int:
     return requested
 
 
+def _generate_devtoolbox_sliced(
+    schema: FormSchema,
+    fields_subset: list[FormField],
+    user_input: str,
+    count: int,
+    config: AIConfig,
+    overrides: dict[str, Any],
+    start_run_index: int,
+    status_cb: Callable[[str], None] | None,
+    stop_check: Callable[[], bool] | None,
+    allow_rate_limit_wait: bool = True,
+    max_budget_seconds: float | None = None,
+) -> AIGenerationResult:
+    """Generate answers across compact slices for small 3B DevToolbox models with per-slice retry."""
+    if max_budget_seconds is None and os.environ.get("VERCEL"):
+        max_budget_seconds = 36.0
+    deadline = (time.monotonic() + max_budget_seconds) if max_budget_seconds else None
+
+    slices = [
+        fields_subset[start : start + _DEVTOOLBOX_SLICE_SIZE]
+        for start in range(0, len(fields_subset), _DEVTOOLBOX_SLICE_SIZE)
+    ]
+
+    def _run_slice(slice_fields: list[FormField]) -> tuple[list[dict[str, Any]], str]:
+        s_msg, u_msg, a_map = build_generation_prompts(
+            schema=schema,
+            user_input=user_input,
+            count=count,
+            diversity=config.diversity,
+            overrides=overrides,
+            start_run_index=start_run_index,
+            fields_subset=slice_fields,
+            dedupe_options=False,
+        )
+        max_attempts = 3 if allow_rate_limit_wait else 2
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            if stop_check and stop_check():
+                raise AIProviderError("Cancelled by user.")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AIProviderError("AI time budget exceeded while slicing form fields.")
+            try:
+                raw, _, model_used = _invoke_single_provider(
+                    "devtoolbox", s_msg, u_msg, config, wait_for_cooldown=False, stop_check=stop_check
+                )
+                parsed = extract_json_payload(raw)
+                sub_answers = _normalize_batch_response(parsed, count, slice_fields, a_map)
+                return sub_answers, model_used
+            except AIProviderError as exc:
+                last_exc = exc
+                if attempt >= max_attempts or (exc.rate_limited and not allow_rate_limit_wait):
+                    raise
+                wait_s = (
+                    min(5.0, max(1.2, (exc.retry_after or 2.5) * 0.6 + random.uniform(0.2, 0.8)))
+                    if exc.rate_limited
+                    else random.uniform(0.3, 0.9)
+                )
+                if deadline is not None and (time.monotonic() + wait_s + 2.0) >= deadline:
+                    raise
+                if status_cb and exc.rate_limited:
+                    status_cb(f"DevToolbox slice retry {attempt}/{max_attempts - 1} in {wait_s:.1f}s...")
+                _sleep_cooperative(wait_s, stop_check)
+        assert last_exc is not None
+        raise last_exc
+
+    merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
+    used_model = config.model or "llama-3.2-3b-instruct"
+
+    if len(slices) <= 1:
+        if slices:
+            sub_answers, used_model = _run_slice(slices[0])
+            for i in range(count):
+                merged_runs[i].update(sub_answers[i])
+    else:
+        max_workers = min(2, len(slices))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_run_slice, sl) for sl in slices]
+            slice_results: list[tuple[list[dict[str, Any]], str] | None] = [None] * len(futs)
+            fut_to_idx = {fut: idx for idx, fut in enumerate(futs)}
+            try:
+                for fut in as_completed(futs):
+                    slice_results[fut_to_idx[fut]] = fut.result()
+            except Exception:
+                for pending in futs:
+                    pending.cancel()
+                raise
+            for item in slice_results:
+                assert item is not None
+                sub_answers, used_model = item
+                for i in range(count):
+                    merged_runs[i].update(sub_answers[i])
+
+    return AIGenerationResult(
+        answers_list=merged_runs,
+        provider_used="devtoolbox",
+        model_used=used_model,
+        is_ai=True,
+        notes=[],
+    )
+
+
 def _generate_with_pool(
     schema: FormSchema,
     fields_subset: list[FormField],
@@ -1308,35 +1554,21 @@ def _generate_with_pool(
             batch_size=config.batch_size,
         )
         try:
-            if chosen.provider == "devtoolbox" and len(fields_subset) > 10:
-                merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
-                used_model = "llama-3.2-3b-instruct"
-                for start in range(0, len(fields_subset), 10):
-                    slice_fields = fields_subset[start : start + 10]
-                    s_msg, u_msg, a_map = build_generation_prompts(
-                        schema=schema,
-                        user_input=user_input,
-                        count=count,
-                        diversity=config.diversity,
-                        overrides=overrides,
-                        start_run_index=start_run_index,
-                        fields_subset=slice_fields,
-                        dedupe_options=False,
-                    )
-                    raw, _, used_model = _invoke_single_provider(
-                        "devtoolbox", s_msg, u_msg, temp_cfg, wait_for_cooldown=False, stop_check=stop_check
-                    )
-                    parsed = extract_json_payload(raw)
-                    sub_answers = _normalize_batch_response(parsed, count, slice_fields, a_map)
-                    for i in range(count):
-                        merged_runs[i].update(sub_answers[i])
-                return AIGenerationResult(
-                    answers_list=merged_runs,
-                    provider_used="devtoolbox",
-                    model_used=used_model,
-                    is_ai=True,
-                    notes=notes,
+            if chosen.provider == "devtoolbox":
+                res = _generate_devtoolbox_sliced(
+                    schema=schema,
+                    fields_subset=fields_subset,
+                    user_input=user_input,
+                    count=count,
+                    config=temp_cfg,
+                    overrides=overrides,
+                    start_run_index=start_run_index,
+                    status_cb=status_cb,
+                    stop_check=stop_check,
+                    allow_rate_limit_wait=False,
                 )
+                res.notes.extend(notes)
+                return res
 
             system_msg, user_msg, alias_to_key = build_generation_prompts(
                 schema=schema,
@@ -1346,7 +1578,7 @@ def _generate_with_pool(
                 overrides=overrides,
                 start_run_index=start_run_index,
                 fields_subset=fields_subset,
-                dedupe_options=(chosen.provider != "devtoolbox"),
+                dedupe_options=True,
             )
             raw, used_prov, used_model = _invoke_single_provider(
                 chosen.provider,
@@ -1411,36 +1643,22 @@ def _generate_chunk_for_fields(
         )
 
     if config.provider != "auto":
-        # Small 3B DevToolbox model needs direct `opts` (no `os` indirection) and <=10 fields per request
-        if config.provider == "devtoolbox" and len(fields_subset) > 10:
-            merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
-            used_model = "llama-3.2-3b-instruct"
-            for start in range(0, len(fields_subset), 10):
-                slice_fields = fields_subset[start : start + 10]
-                s_msg, u_msg, a_map = build_generation_prompts(
-                    schema=schema,
-                    user_input=user_input,
-                    count=count,
-                    diversity=config.diversity,
-                    overrides=overrides,
-                    start_run_index=start_run_index,
-                    fields_subset=slice_fields,
-                    dedupe_options=False,
-                )
-                raw, _, used_model = _invoke_single_provider(
-                    "devtoolbox", s_msg, u_msg, config, wait_for_cooldown=True, stop_check=stop_check
-                )
-                parsed = extract_json_payload(raw)
-                sub_answers = _normalize_batch_response(parsed, count, slice_fields, a_map)
-                for i in range(count):
-                    merged_runs[i].update(sub_answers[i])
-            return AIGenerationResult(
-                answers_list=merged_runs,
-                provider_used="devtoolbox",
-                model_used=used_model,
-                is_ai=True,
-                notes=notes,
+        # Small 3B DevToolbox model needs direct `opts` (no `os` indirection) and <=12 fields per slice
+        if config.provider == "devtoolbox":
+            res = _generate_devtoolbox_sliced(
+                schema=schema,
+                fields_subset=fields_subset,
+                user_input=user_input,
+                count=count,
+                config=config,
+                overrides=overrides,
+                start_run_index=start_run_index,
+                status_cb=status_cb,
+                stop_check=stop_check,
+                allow_rate_limit_wait=True,
             )
+            res.notes.extend(notes)
+            return res
 
         system_msg, user_msg, alias_to_key = build_generation_prompts(
             schema=schema,
@@ -1450,7 +1668,7 @@ def _generate_chunk_for_fields(
             overrides=overrides,
             start_run_index=start_run_index,
             fields_subset=fields_subset,
-            dedupe_options=(config.provider != "devtoolbox"),
+            dedupe_options=True,
         )
         max_attempts = 4
         for attempt in range(1, max_attempts + 1):
@@ -1483,17 +1701,24 @@ def _generate_chunk_for_fields(
                     continue
                 raise
 
+    is_vercel = bool(os.environ.get("VERCEL"))
+    has_pollinations_key = bool(config.api_key.strip())
     cascade: list[tuple[str, bool]] = []
-    if list_ollama_models(config.base_url or "http://localhost:11434"):
+    if not is_vercel and list_ollama_models(config.base_url or "http://localhost:11434"):
         cascade.append(("ollama", False))
-    if _get_pollinations_wait() <= 0.5:
+
+    # Anonymous Pollinations enforces ~3.3 KB payload limits and 45s IP cooldowns; route larger forms to sliced DevToolbox first.
+    if not has_pollinations_key and len(fields_subset) > _DEVTOOLBOX_SLICE_SIZE:
+        cascade.append(("devtoolbox", False))
+        if _get_pollinations_wait() <= 0.5 and len(fields_subset) <= 16:
+            cascade.append(("pollinations", False))
+    elif _get_pollinations_wait() <= 0.5 or has_pollinations_key:
         cascade.append(("pollinations", False))
         cascade.append(("devtoolbox", False))
     else:
         cascade.append(("devtoolbox", False))
-        cascade.append(("pollinations", True))
-    if ("pollinations", True) not in cascade:
-        cascade.append(("pollinations", True))
+        if not is_vercel:
+            cascade.append(("pollinations", True))
 
     errors: list[str] = []
     for prov_id, allow_wait in cascade:
@@ -1512,8 +1737,8 @@ def _generate_chunk_for_fields(
                 diversity=config.diversity,
                 batch_size=config.batch_size,
             )
-            if prov_id == "devtoolbox" and len(fields_subset) > 10:
-                return _generate_chunk_for_fields(
+            if prov_id == "devtoolbox":
+                res = _generate_devtoolbox_sliced(
                     schema=schema,
                     fields_subset=fields_subset,
                     user_input=user_input,
@@ -1523,7 +1748,10 @@ def _generate_chunk_for_fields(
                     start_run_index=start_run_index,
                     status_cb=status_cb,
                     stop_check=stop_check,
+                    allow_rate_limit_wait=True,
                 )
+                res.notes.extend(notes)
+                return res
 
             system_msg, user_msg, alias_to_key = build_generation_prompts(
                 schema=schema,
@@ -1533,7 +1761,7 @@ def _generate_chunk_for_fields(
                 overrides=overrides,
                 start_run_index=start_run_index,
                 fields_subset=fields_subset,
-                dedupe_options=(prov_id != "devtoolbox"),
+                dedupe_options=True,
             )
             raw, used_prov, used_model = _invoke_single_provider(
                 prov_id,
@@ -1584,8 +1812,8 @@ def generate_answer_batch(
             notes=[],
         )
 
-    # First try generating all active fields together; if count > 1 or >22 fields hits output limits,
-    # also support splitting large forms (>22 fields) into 15-field section chunks cleanly.
+    # First try generating all active fields together (or via sliced DevToolbox); for monolithic providers,
+    # fall back to 15-field section chunks when >15 fields hits output truncation.
     notes: list[str] = []
     try:
         res = _generate_chunk_for_fields(
@@ -1604,8 +1832,12 @@ def generate_answer_batch(
         return res
     except AIProviderError as first_err:
         notes.append(str(first_err))
-        if len(active_fields) > 15 and not first_err.rate_limited:
-            # Split large forms into 15-field slices so small 3B models never truncate output
+        already_sliced_devtoolbox = (
+            config.provider == "devtoolbox"
+            or (config.provider == "auto" and not config.api_key.strip() and len(active_fields) > _DEVTOOLBOX_SLICE_SIZE)
+        )
+        if len(active_fields) > 15 and not first_err.rate_limited and not already_sliced_devtoolbox:
+            # Split large forms into 15-field slices so monolithic models never truncate output
             try:
                 merged_runs: list[dict[str, Any]] = [{} for _ in range(count)]
                 last_prov, last_model = config.provider, "auto"
@@ -1676,7 +1908,7 @@ def repair_answers_with_ai(
     prov_to_use = config.provider if config.provider not in ("auto", "pool") else "devtoolbox"
     merged = dict(previous_answers)
     # Chunk repair fields for DevToolbox so 30+ field forms never truncate JSON output
-    step_size = 10 if prov_to_use == "devtoolbox" else len(schema.fields) or 1
+    step_size = _DEVTOOLBOX_SLICE_SIZE if prov_to_use == "devtoolbox" else len(schema.fields) or 1
     for start in range(0, len(schema.fields), step_size):
         slice_fields = schema.fields[start : start + step_size]
         _, compact_fields, alias_to_key = _compact_fields_payload(
@@ -1758,7 +1990,7 @@ def test_ai_provider(config: AIConfig) -> dict[str, Any]:
 
     if config.provider == "auto":
         candidates: list[str] = []
-        if list_ollama_models(config.base_url or "http://localhost:11434"):
+        if not os.environ.get("VERCEL") and list_ollama_models(config.base_url or "http://localhost:11434"):
             candidates.append("ollama")
         if _get_pollinations_wait() <= 0.5:
             candidates.append("pollinations")

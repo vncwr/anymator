@@ -48,6 +48,21 @@ function fmtTime(ts) {
   return new Date(ts * 1000).toLocaleString();
 }
 
+async function readJsonSafe(res) {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 180);
+    return {
+      ok: false,
+      error: snippet
+        ? `Server returned non-JSON HTTP ${res.status}: ${snippet}`
+        : `Server returned empty HTTP ${res.status} response.`,
+    };
+  }
+}
+
 function applyTheme(theme) {
   const mode = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = mode;
@@ -136,11 +151,12 @@ function renderKeysTable() {
     const maxRunsEl = tr.querySelector(".k-max-runs");
 
     async function patchKey(payload) {
-      await fetch(`/api/admin/keys/${k.key_id}`, {
+      const res = await fetch(`/api/admin/keys/${k.key_id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      await readJsonSafe(res);
       await loadOverview();
     }
 
@@ -231,8 +247,8 @@ async function loadOverview() {
     showLoggedOut();
     return;
   }
-  const data = await res.json();
-  if (!data.ok) return;
+  const data = await readJsonSafe(res);
+  if (!res.ok || !data.ok) return;
 
   aels.ephemeralWarn.classList.toggle("hidden", !data.ephemeral_warning);
   aels.statPending.textContent = String(data.stats.pending_keys);
@@ -270,19 +286,24 @@ function showLoggedOut() {
 
 aels.loginBtn.addEventListener("click", async () => {
   aels.loginError.classList.add("hidden");
-  const res = await fetch("/api/admin/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ password: aels.adminPasswordInput.value }),
-  });
-  const data = await res.json();
-  if (!data.ok) {
-    aels.loginError.textContent = data.error || "Login failed.";
+  try {
+    const res = await fetch("/api/admin/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: aels.adminPasswordInput.value }),
+    });
+    const data = await readJsonSafe(res);
+    if (!res.ok || !data.ok) {
+      aels.loginError.textContent = data.error || "Login failed.";
+      aels.loginError.classList.remove("hidden");
+      return;
+    }
+    aels.adminPasswordInput.value = "";
+    showLoggedIn();
+  } catch (err) {
+    aels.loginError.textContent = `Network error: ${err}`;
     aels.loginError.classList.remove("hidden");
-    return;
   }
-  aels.adminPasswordInput.value = "";
-  showLoggedIn();
 });
 
 aels.adminPasswordInput.addEventListener("keydown", (e) => {
@@ -324,8 +345,8 @@ aels.issueKeyBtn.addEventListener("click", async () => {
         max_runs: Number(aels.newKeyMaxRuns.value || 0),
       }),
     });
-    const data = await res.json();
-    if (data.ok) {
+    const data = await readJsonSafe(res);
+    if (res.ok && data.ok) {
       aels.issuedKeyResult.innerHTML = `Issued active key (copy once): <span class="mono">${esc(
         data.key
       )}</span>`;
@@ -340,7 +361,7 @@ aels.issueKeyBtn.addEventListener("click", async () => {
 
 async function initAdmin() {
   const res = await fetch("/api/admin/session");
-  const data = await res.json();
+  const data = await readJsonSafe(res);
   if (!data.admin_configured) {
     aels.adminConfigWarn.textContent =
       "Set GFORM_ADMIN_PASSWORD in your environment variables before signing in.";

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from flask import Flask, Response, jsonify, make_response, request, send_from_directory, stream_with_context
+from werkzeug.exceptions import HTTPException
 
 from gform.ai_engine import (
     PROVIDER_CATALOG,
@@ -67,6 +69,18 @@ sql_store = SQLStore()
 auth_manager = AuthManager(sql_store)
 
 ADMIN_COOKIE_NAME = "gform_admin_session"
+
+
+@app.errorhandler(Exception)
+def handle_api_exception(exc: Exception) -> tuple[Response, int] | Exception:
+    """Ensure API routes always return structured JSON rather than HTML/text error pages."""
+    if not request.path.startswith("/api/"):
+        if isinstance(exc, HTTPException):
+            return exc
+        raise exc
+    if isinstance(exc, HTTPException):
+        return jsonify({"ok": False, "error": exc.description or str(exc)}), exc.code or 500
+    return jsonify({"ok": False, "error": f"Server error: {exc}"}), 500
 
 
 def _parse_ai_config(payload: dict[str, Any]) -> AIConfig:
@@ -401,6 +415,7 @@ def api_preview() -> tuple[Response, int] | Response:
 @app.post("/api/run-chunk")
 def api_run_chunk() -> tuple[Response, int] | Response:
     """Stateless Vercel-friendly execution endpoint running one AI + submission batch."""
+    chunk_started_at = time.monotonic()
     body = request.get_json(silent=True) or {}
     raw_url = str(body.get("url") or "").strip()
     schema_dict = body.get("schema") if isinstance(body.get("schema"), dict) else None
@@ -542,18 +557,22 @@ def api_run_chunk() -> tuple[Response, int] | Response:
 
         sub_res = submit_form_payload(schema, tuples, fresh_session=True)
         if should_attempt_ai_repair(sub_res):
-            try:
-                repaired = repair_answers_with_ai(
-                    schema=schema,
-                    previous_answers=raw_answers,
-                    google_errors=sub_res.errors,
-                    user_input=user_input,
-                    config=cfg,
-                )
-                tuples, readable, visited = build_submission_payload(schema, repaired, overrides=overrides)
-                sub_res = submit_form_payload(schema, tuples, fresh_session=True)
-            except Exception as repair_exc:
-                sub_res.errors.append(f"AI repair skipped: {repair_exc}")
+            within_budget = not os.environ.get("VERCEL") or (time.monotonic() - chunk_started_at) < 38.0
+            if within_budget:
+                try:
+                    repaired = repair_answers_with_ai(
+                        schema=schema,
+                        previous_answers=raw_answers,
+                        google_errors=sub_res.errors,
+                        user_input=user_input,
+                        config=cfg,
+                    )
+                    tuples, readable, visited = build_submission_payload(schema, repaired, overrides=overrides)
+                    sub_res = submit_form_payload(schema, tuples, fresh_session=True)
+                except Exception as repair_exc:
+                    sub_res.errors.append(f"AI repair skipped: {repair_exc}")
+            else:
+                sub_res.errors.append("AI repair skipped: Vercel runtime budget reached.")
 
         status_str = "submitted" if sub_res.ok else "blocked" if sub_res.blocked else "failed"
         if sub_res.ok:
