@@ -259,36 +259,12 @@ select {
 }
 
 .brand-mark {
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   flex-shrink: 0;
   display: grid;
   place-items: center;
-  border-radius: 9px;
-  color: #fff;
-  background: linear-gradient(145deg, #a193ff 0%, var(--accent-strong) 55%, #4f3fd9 100%);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12) inset, 0 6px 16px -6px var(--accent-strong);
-}
-
-.brand-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.brand-title {
-  font-size: 14.5px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.brand-sub {
-  display: none;
-  font-size: 11.5px;
-  color: var(--muted);
+  color: var(--accent);
 }
 
 .topbar-meta {
@@ -1037,7 +1013,6 @@ select {
   color: var(--accent-text);
   background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, #fff) 0%, var(--accent-strong) 100%);
   border-color: var(--accent-strong);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset, 0 8px 20px -10px var(--accent-strong);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -1835,10 +1810,6 @@ select {
 @media (min-width: 640px) {
   .topbar {
     padding: 0 20px;
-  }
-
-  .brand-sub {
-    display: block;
   }
 
   .topbar .status-text {
