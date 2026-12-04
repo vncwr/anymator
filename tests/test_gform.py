@@ -1709,6 +1709,67 @@ class TestAuthAdminAndVercel(unittest.TestCase):
             [{"entry.2001": "Instructor"}, {}],
         )
 
+    def test_identity_source_ai_vs_roster_setting(self):
+        from gform.ai_engine import _enforce_gmail_and_unique_identities, build_generation_prompts
+        from gform.schema import EmailMode, FormField, FormPage, FormSchema
+
+        f_name = FormField(
+            entry_id="3001",
+            key="entry.3001",
+            title="Full Name",
+            type_name="Short Answer",
+            raw_type=0,
+            required=True,
+        )
+        f_email = FormField(
+            entry_id="3002",
+            key="entry.3002",
+            title="Email Address",
+            type_name="Short Answer",
+            raw_type=0,
+            required=True,
+        )
+        schema = FormSchema(
+            source_url="https://docs.google.com/forms/d/e/test/viewform",
+            resolved_url="https://docs.google.com/forms/d/e/test/viewform",
+            view_url="https://docs.google.com/forms/d/e/test/viewform",
+            post_url="https://docs.google.com/forms/d/e/test/formResponse",
+            title="Identity Source Test",
+            description="",
+            confirmation_message=None,
+            email_mode=EmailMode.NONE,
+            fbzx="1",
+            fvv="1",
+            partial_response="[]",
+            pages=[FormPage(index=0, section_id=None, title="Page 1", fields=[f_name, f_email])],
+            fields=[f_name, f_email],
+        )
+
+        _, roster_msg, _ = build_generation_prompts(
+            schema=schema,
+            user_input="Students",
+            count=2,
+            identity_source="roster",
+        )
+        _, ai_msg, _ = build_generation_prompts(
+            schema=schema,
+            user_input="Students",
+            count=2,
+            identity_source="ai",
+        )
+        self.assertIn("Suggested distinct identities", roster_msg)
+        self.assertNotIn("Suggested distinct identities", ai_msg)
+
+        rows_ai = [{"entry.3001": "Maria Santos", "entry.3002": "maria.santos@yahoo.com"}]
+        _enforce_gmail_and_unique_identities(schema, rows_ai, identity_source="ai")
+        self.assertEqual(rows_ai[0]["entry.3001"], "Maria Santos")
+        self.assertEqual(rows_ai[0]["entry.3002"], "maria.santos@gmail.com")
+
+        rows_roster = [{"entry.3001": "Maria Santos", "entry.3002": "maria.santos@yahoo.com"}]
+        _enforce_gmail_and_unique_identities(schema, rows_roster, identity_source="roster")
+        self.assertNotEqual(rows_roster[0]["entry.3001"], "Maria Santos")
+        self.assertTrue(rows_roster[0]["entry.3002"].endswith("@gmail.com"))
+
 
 if __name__ == "__main__":
     unittest.main()

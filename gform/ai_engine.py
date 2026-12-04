@@ -146,6 +146,7 @@ class AIConfig:
     batch_size: int = 4
     allow_heuristic_fallback: bool = False
     hybrid_mode: bool = False
+    identity_source: str = "roster"  # "roster" | "ai"
     api_pool: list[APIProfile] = field(default_factory=list)
 
 
@@ -851,13 +852,15 @@ def _enforce_gmail_and_unique_identities(
     rows: list[dict[str, Any]],
     overrides: dict[str, Any] | None = None,
     overrides_list: list[dict[str, Any]] | None = None,
+    identity_source: str = "roster",
 ) -> list[dict[str, Any]]:
-    """Ensure every generated/unpinned email uses @gmail.com and every name/email stays distinct and non-similar."""
+    """Ensure every generated/unpinned email uses @gmail.com and enforce roster uniqueness when identity_source='roster'."""
     name_fields = [f for f in schema.fields if _is_name_field(f)]
     email_fields = [f for f in schema.fields if _is_email_field(f)]
     if not name_fields and not email_fields:
         return rows
 
+    use_ai_identities = (identity_source or "roster").strip().lower() == "ai"
     per_run = _effective_overrides_per_run(overrides, overrides_list, len(rows))
     for offset, row in enumerate(rows):
         row_ovr = per_run[offset] if offset < len(per_run) else {}
@@ -869,6 +872,8 @@ def _enforce_gmail_and_unique_identities(
                 continue
             raw_name = str(row.get(nf.key) or "").strip()
             if not raw_name and not nf.required:
+                continue
+            if use_ai_identities and raw_name:
                 continue
             tokens = _name_tokens(raw_name)
             full_norm = " ".join(tokens)
@@ -891,6 +896,10 @@ def _enforce_gmail_and_unique_identities(
             local_slug = re.sub(r"[^a-z0-9._-]", "", local_part.lower()).strip("._-")
             cand_gmail = f"{local_slug}@gmail.com" if (at_sign and local_slug) else ""
             full_norm = " ".join(local_tokens)
+
+            if use_ai_identities and cand_gmail:
+                row[ef.key] = cand_gmail
+                continue
 
             if not cand_gmail or not local_tokens or _is_similar_or_cliche_identity(local_tokens, full_norm, cand_gmail.lower()):
                 allocated = _allocate_unique_identity()
@@ -920,6 +929,7 @@ def build_generation_prompts(
     fields_subset: list[FormField] | None = None,
     dedupe_options: bool = True,
     overrides_list: list[dict[str, Any]] | None = None,
+    identity_source: str = "roster",
 ) -> tuple[str, str, dict[str, str]]:
     """Build compact system/user prompts and return (system_msg, user_msg, alias_to_key)."""
     overrides = overrides or {}
@@ -989,7 +999,7 @@ def build_generation_prompts(
 
     has_identity_fields = any(_is_email_field(f) or _is_name_field(f) for f in target_fields)
     identity_hints = ""
-    if has_identity_fields:
+    if has_identity_fields and (identity_source or "roster").strip().lower() != "ai":
         hints = [
             f"#{start_run_index + i}: {fn} {ln} <{em}>"
             for i in range(count)
@@ -1786,6 +1796,7 @@ def _generate_devtoolbox_sliced(
             fields_subset=slice_fields,
             dedupe_options=False,
             overrides_list=overrides_list,
+            identity_source=config.identity_source,
         )
         max_attempts = 3 if allow_rate_limit_wait else 2
         last_exc: Exception | None = None
@@ -1910,6 +1921,7 @@ def _generate_with_pool(
             base_url=chosen.base_url,
             diversity=config.diversity,
             batch_size=config.batch_size,
+            identity_source=config.identity_source,
         )
         try:
             if chosen.provider == "devtoolbox":
@@ -1939,6 +1951,7 @@ def _generate_with_pool(
                 fields_subset=fields_subset,
                 dedupe_options=True,
                 overrides_list=overrides_list,
+                identity_source=config.identity_source,
             )
             raw, used_prov, used_model = _invoke_single_provider(
                 chosen.provider,
@@ -2100,6 +2113,7 @@ def _generate_chunk_for_fields(
                 base_url=config.base_url,
                 diversity=config.diversity,
                 batch_size=config.batch_size,
+                identity_source=config.identity_source,
             )
             if prov_id == "devtoolbox":
                 res = _generate_devtoolbox_sliced(
@@ -2128,6 +2142,7 @@ def _generate_chunk_for_fields(
                 fields_subset=fields_subset,
                 dedupe_options=True,
                 overrides_list=overrides_list,
+                identity_source=config.identity_source,
             )
             raw, used_prov, used_model = _invoke_single_provider(
                 prov_id,
@@ -2205,7 +2220,11 @@ def generate_answer_batch(
             if not ai_fields:
                 fallback_seed = start_run_index + random.randint(0, 999)
                 _enforce_gmail_and_unique_identities(
-                    schema, local_rows, overrides=overrides, overrides_list=overrides_list
+                    schema,
+                    local_rows,
+                    overrides=overrides,
+                    overrides_list=overrides_list,
+                    identity_source=config.identity_source,
                 )
                 _apply_nemsu_academic_fallbacks(
                     schema,
@@ -2254,7 +2273,11 @@ def generate_answer_batch(
         res.notes = notes + res.notes
         fallback_seed = start_run_index + random.randint(0, 999)
         _enforce_gmail_and_unique_identities(
-            schema, res.answers_list, overrides=overrides, overrides_list=overrides_list
+            schema,
+            res.answers_list,
+            overrides=overrides,
+            overrides_list=overrides_list,
+            identity_source=config.identity_source,
         )
         _apply_nemsu_academic_fallbacks(
             schema,
@@ -2295,7 +2318,11 @@ def generate_answer_batch(
                 merged_runs = _merge_with_hybrid(merged_runs)
                 fallback_seed = start_run_index + random.randint(0, 999)
                 _enforce_gmail_and_unique_identities(
-                    schema, merged_runs, overrides=overrides, overrides_list=overrides_list
+                    schema,
+                    merged_runs,
+                    overrides=overrides,
+                    overrides_list=overrides_list,
+                    identity_source=config.identity_source,
                 )
                 _apply_nemsu_academic_fallbacks(
                     schema,

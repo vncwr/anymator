@@ -103,6 +103,8 @@ def _parse_ai_config(payload: dict[str, Any]) -> AIConfig:
                 label=str(entry.get("label") or "").strip(),
             )
         )
+    raw_id_src = str(ai_raw.get("identity_source") or "roster").strip().lower()
+    identity_source = "ai" if raw_id_src == "ai" else "roster"
     return AIConfig(
         provider=str(ai_raw.get("provider") or "auto").strip().lower(),
         model=str(ai_raw.get("model") or "").strip(),
@@ -112,6 +114,7 @@ def _parse_ai_config(payload: dict[str, Any]) -> AIConfig:
         batch_size=max(1, min(8, int(ai_raw.get("batch_size") or 4))),
         allow_heuristic_fallback=bool(ai_raw.get("allow_heuristic_fallback", False)),
         hybrid_mode=bool(ai_raw.get("hybrid_mode", False)),
+        identity_source=identity_source,
         api_pool=pool,
     )
 

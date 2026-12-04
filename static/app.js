@@ -65,6 +65,7 @@ const els = {
   poolRows: document.getElementById("poolRows"),
   addPoolApiBtn: document.getElementById("addPoolApiBtn"),
   hybridModeToggle: document.getElementById("hybridModeToggle"),
+  identitySource: document.getElementById("identitySource"),
   allowFallbackToggle: document.getElementById("allowFallbackToggle"),
   testAiBtn: document.getElementById("testAiBtn"),
   aiTestResult: document.getElementById("aiTestResult"),
@@ -273,6 +274,7 @@ function getAiPayload() {
     batch_size: Number(els.batchSize.value || 4),
     allow_heuristic_fallback: els.allowFallbackToggle.checked,
     hybrid_mode: Boolean(els.hybridModeToggle && els.hybridModeToggle.checked),
+    identity_source: (els.identitySource && els.identitySource.value) || "roster",
     api_pool: state.apiPool,
   };
 }
@@ -292,6 +294,7 @@ function saveLocalSettings(syncDefault = true) {
     batch_size: els.batchSize.value,
     allow_fallback: els.allowFallbackToggle.checked,
     hybrid_mode: Boolean(els.hybridModeToggle && els.hybridModeToggle.checked),
+    identity_source: (els.identitySource && els.identitySource.value) || "roster",
     api_pool: state.apiPool,
     form_urls: els.formUrls.value,
     runs_per_form: els.runsPerForm.value,
@@ -323,6 +326,7 @@ function saveLocalSettings(syncDefault = true) {
           batch_size: tabPayload.batch_size,
           allow_fallback: tabPayload.allow_fallback,
           hybrid_mode: tabPayload.hybrid_mode,
+          identity_source: tabPayload.identity_source,
           api_pool: tabPayload.api_pool,
         })
       );
@@ -362,6 +366,9 @@ function loadLocalSettings() {
     }
     if (saved.hybrid_mode !== undefined && els.hybridModeToggle) {
       els.hybridModeToggle.checked = Boolean(saved.hybrid_mode);
+    }
+    if (saved.identity_source && els.identitySource) {
+      els.identitySource.value = saved.identity_source === "ai" ? "ai" : "roster";
     }
     if (Array.isArray(saved.api_pool)) {
       state.apiPool = saved.api_pool;
@@ -1231,7 +1238,7 @@ els.addPoolApiBtn.addEventListener("click", () => {
   saveLocalSettings();
 });
 
-[els.aiModel, els.aiBaseUrl, els.aiApiKey, els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle, els.hybridModeToggle].forEach(
+[els.aiModel, els.aiBaseUrl, els.aiApiKey, els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle, els.hybridModeToggle, els.identitySource].forEach(
   (el) => el && el.addEventListener("change", () => saveLocalSettings(true))
 );
 

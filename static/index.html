@@ -203,6 +203,13 @@
                   <input id="jitterSeconds" type="number" min="0" max="30" step="0.5" value="0.8">
                 </div>
               </div>
+              <div class="field">
+                <label for="identitySource">Names &amp; Emails</label>
+                <select id="identitySource">
+                  <option value="roster" selected>Hardcoded roster (538 names)</option>
+                  <option value="ai">AI-generated names &amp; emails</option>
+                </select>
+              </div>
               <label class="toggle-check subtle" for="hybridModeToggle" title="Let AI answer written & key fields while sampling scales, ratings, and grids locally (~5-10x less AI quota burn).">
                 <input id="hybridModeToggle" type="checkbox">
                 <span>Hybrid mode (AI text + local scales/grids)</span>
