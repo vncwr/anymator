@@ -7,27 +7,42 @@
   <link rel="icon" href="/favicon.ico" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <meta name="theme-color" content="#0b0b10">
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <div class="shell">
-    <header class="topbar topbar-end">
+    <header class="topbar">
+      <a href="/" class="brand" aria-label="GForm Automator home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h16"/></svg>
+        </span>
+      </a>
       <div class="topbar-meta">
-        <span id="authHeaderPill" class="pill">Locked</span>
-        <a href="/admin" class="nav-link">Admin</a>
-        <button type="button" id="themeToggleBtn" class="nav-link">Light</button>
-        <span id="healthBadge" class="status-tag">
+        <span id="healthBadge" class="status-tag" role="status">
           <span class="dot"></span>
           <span class="status-text">Connecting</span>
         </span>
+        <span id="authHeaderPill" class="pill">Locked</span>
+        <a href="/admin" class="nav-link">Admin</a>
+        <button type="button" id="themeToggleBtn" class="nav-link" aria-label="Toggle color theme">Light</button>
       </div>
     </header>
 
     <main id="workspaceMain" class="workspace">
-      <aside class="sidebar">
+      <div class="page-intro">
+        <h1>Automation workspace</h1>
+        <p>Inspect a form, shape the responses, then run batches with live monitoring.</p>
+      </div>
+
+      <aside class="sidebar" aria-label="Run configuration">
         <section class="panel">
           <div id="accessBox" class="sidebar-section auth-box">
+            <div class="section-head">
+              <span class="step">01</span>
+              <span class="section-title">Access</span>
+            </div>
             <div class="label-row">
               <label for="accessKeyInput">Access key</label>
             </div>
@@ -57,8 +72,16 @@
             </div>
           </div>
 
-          <div class="sidebar-section">
-            <div class="section-kicker">Target</div>
+          <div id="lockNote" class="lock-note" role="note">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+            <span>Verify an approved access key to unlock form setup and runs.</span>
+          </div>
+
+          <div class="sidebar-section gated">
+            <div class="section-head">
+              <span class="step">02</span>
+              <span class="section-title">Target</span>
+            </div>
             <div class="field">
               <div class="label-row">
                 <label for="formUrls">Form URLs</label>
@@ -83,16 +106,22 @@
             </div>
 
             <label class="switch-row" for="dryRunToggle">
-              <span class="switch-label">Dry run</span>
+              <span class="switch-copy">
+                <span class="switch-label">Dry run</span>
+                <span id="dryRunHint" class="switch-hint">Safe mode: nothing is submitted</span>
+              </span>
               <span class="switch-control">
-                <input id="dryRunToggle" type="checkbox">
+                <input id="dryRunToggle" type="checkbox" checked aria-describedby="dryRunHint">
                 <span class="switch-track" aria-hidden="true"></span>
               </span>
             </label>
           </div>
 
-          <div class="sidebar-section">
-            <div class="section-kicker">Responses</div>
+          <div class="sidebar-section gated">
+            <div class="section-head">
+              <span class="step">03</span>
+              <span class="section-title">Responses</span>
+            </div>
             <div class="preset-links" role="group" aria-label="Response presets">
               <button type="button" class="text-chip" data-preset="student">Students</button>
               <button type="button" class="text-chip" data-preset="positive">Positive</button>
@@ -150,7 +179,7 @@
             <div id="aiTestResult" class="inline-note hidden"></div>
           </div>
 
-          <div class="sidebar-section">
+          <div class="sidebar-section sidebar-section-flush gated">
             <details class="advanced-box">
               <summary>
                 <span>Advanced options</span>
@@ -204,7 +233,14 @@
           </div>
 
           <div class="sidebar-section actions">
-            <button type="button" id="startBtn" class="btn btn-primary btn-full">Run automation</button>
+            <div id="miniProgress" class="mini-progress hidden">
+              <div class="mini-progress-row">
+                <span id="miniProgressLabel">Running</span>
+                <span id="miniProgressText" class="mono">0 / 0</span>
+              </div>
+              <div class="mini-progress-track" aria-hidden="true"><div id="miniProgressFill" class="mini-progress-fill"></div></div>
+            </div>
+            <button type="button" id="startBtn" class="btn btn-primary btn-full">Start dry run</button>
             <div class="actions-secondary">
               <button type="button" id="inspectBtn" class="btn btn-ghost">Inspect form</button>
               <button type="button" id="previewBtn" class="btn btn-ghost">Preview AI</button>
@@ -215,17 +251,26 @@
       </aside>
 
       <section class="content">
-        <div class="tabbar" role="tablist">
-          <button type="button" class="tab-btn active" data-tab="inspector" role="tab">Schema and overrides</button>
-          <button type="button" class="tab-btn" data-tab="preview" role="tab">AI preview</button>
-          <button type="button" class="tab-btn" data-tab="runner" role="tab">Runs and logs</button>
+        <div class="tabbar" role="tablist" aria-label="Workspace views">
+          <button type="button" class="tab-btn active" data-tab="inspector" role="tab" id="tabbtn-inspector" aria-controls="tab-inspector" aria-selected="true" tabindex="0">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+            <span>Schema</span>
+          </button>
+          <button type="button" class="tab-btn" data-tab="preview" role="tab" id="tabbtn-preview" aria-controls="tab-preview" aria-selected="false" tabindex="-1">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>AI preview</span>
+          </button>
+          <button type="button" class="tab-btn" data-tab="runner" role="tab" id="tabbtn-runner" aria-controls="tab-runner" aria-selected="false" tabindex="-1">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+            <span>Runs &amp; logs</span>
+          </button>
         </div>
 
-        <div id="tab-inspector" class="tab-pane active">
+        <div id="tab-inspector" class="tab-pane active" role="tabpanel" aria-labelledby="tabbtn-inspector" tabindex="0">
           <div id="inspectorEmpty" class="empty-state">
             <div class="empty-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square">
-                <rect x="4" y="3" width="16" height="18"></rect>
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+                <rect x="4" y="3" width="16" height="18" rx="2"></rect>
                 <line x1="8" y1="8" x2="16" y2="8"></line>
                 <line x1="8" y1="12" x2="16" y2="12"></line>
                 <line x1="8" y1="16" x2="12" y2="16"></line>
@@ -248,17 +293,44 @@
               </li>
             </ul>
           </div>
+          <div id="inspectorToolbar" class="inspector-toolbar hidden">
+            <div class="search-field">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="inspectorSearch" type="text" placeholder="Search fields" aria-label="Search fields" autocomplete="off">
+            </div>
+            <div class="inspector-toolbar-row">
+              <div class="segmented" id="inspectorFilter" role="group" aria-label="Filter fields">
+                <button type="button" class="text-chip active" data-filter="all" aria-pressed="true">All</button>
+                <button type="button" class="text-chip" data-filter="required" aria-pressed="false">Required</button>
+                <button type="button" class="text-chip" data-filter="custom" aria-pressed="false">Customized</button>
+              </div>
+              <button type="button" id="toggleAllPagesBtn" class="btn btn-xs btn-ghost">Collapse all</button>
+            </div>
+            <p id="inspectorFilterNote" class="micro-note" aria-live="polite"></p>
+          </div>
           <div id="inspectorContent" class="stack"></div>
         </div>
 
-        <div id="tab-preview" class="tab-pane">
-          <div id="previewEmpty" class="empty-note">
-            Click <strong>Preview AI</strong> to generate sample answers and inspect the exact submission payload before running.
+        <div id="tab-preview" class="tab-pane" role="tabpanel" aria-labelledby="tabbtn-preview" tabindex="0">
+          <div id="previewEmpty" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+            </div>
+            <h2 class="empty-title">No previews yet</h2>
+            <p class="empty-sub">Select <strong>Preview AI</strong> to generate sample answers and review the exact submission payload before running.</p>
           </div>
           <div id="previewContent" class="stack"></div>
         </div>
 
-        <div id="tab-runner" class="tab-pane">
+        <div id="tab-runner" class="tab-pane" role="tabpanel" aria-labelledby="tabbtn-runner" tabindex="0">
+          <div class="pane-toolbar">
+            <div class="section-label">Overview</div>
+            <div class="metric-actions">
+              <button type="button" id="exportJsonBtn" class="btn btn-xs btn-ghost" disabled>Export JSON</button>
+              <button type="button" id="exportCsvBtn" class="btn btn-xs btn-ghost" disabled>Export CSV</button>
+            </div>
+          </div>
+
           <div class="metrics">
             <div class="metric">
               <span class="metric-label">Status</span>
@@ -276,19 +348,15 @@
               <span class="metric-label">Failed</span>
               <span id="jobFailCount" class="metric-val is-err">0</span>
             </div>
-            <div class="metric-actions">
-              <button type="button" id="exportJsonBtn" class="btn btn-xs btn-ghost" disabled>JSON</button>
-              <button type="button" id="exportCsvBtn" class="btn btn-xs btn-ghost" disabled>CSV</button>
-            </div>
           </div>
 
-          <div class="progress-bar">
+          <div class="progress-bar" aria-hidden="true">
             <div id="progressBar" class="progress-fill" style="width: 0%"></div>
           </div>
 
           <div class="section-block">
             <div class="section-label">Activity</div>
-            <div id="liveLog" class="log-box"></div>
+            <div id="liveLog" class="log-box" aria-live="polite"></div>
           </div>
 
           <div class="section-block">
@@ -299,6 +367,24 @@
       </section>
     </main>
   </div>
+
+  <div id="toastRegion" class="toast-region" role="status" aria-live="polite"></div>
+
+  <dialog id="runConfirmDialog" class="dialog" aria-labelledby="runConfirmTitle">
+    <form method="dialog" class="dialog-body">
+      <div class="dialog-head">
+        <span id="runConfirmBadge" class="pill pill-ok">Dry run</span>
+        <h2 id="runConfirmTitle">Start dry run?</h2>
+        <p id="runConfirmSub" class="muted-note">Review the job before it starts.</p>
+      </div>
+      <dl id="runConfirmSummary" class="summary-list"></dl>
+      <div id="runConfirmWarn" class="banner banner-warn hidden"></div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" value="confirm" id="runConfirmBtn" class="btn btn-primary">Start</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/static/app.js"></script>
 </body>

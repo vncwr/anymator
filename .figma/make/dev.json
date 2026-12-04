@@ -1,0 +1,4 @@
+{
+  "installOn": ["requirements.txt"],
+  "restartOn": ["app.py", "gform/**", "static/**"]
+}

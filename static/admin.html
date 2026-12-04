@@ -7,102 +7,118 @@
   <link rel="icon" href="/favicon.ico" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <meta name="theme-color" content="#0b0b10">
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
-<body>
+<body class="admin-page">
   <div class="shell">
     <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span class="brand-title">GForm Admin</span>
-      </div>
+      <a href="/admin" class="brand" aria-label="GForm Admin home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h16"/></svg>
+        </span>
+      </a>
       <div class="topbar-meta">
         <a href="/" class="nav-link">Automator</a>
-        <button type="button" id="themeToggleBtn" class="nav-link">Light</button>
+        <button type="button" id="themeToggleBtn" class="nav-link" aria-label="Toggle color theme">Light</button>
         <button type="button" id="logoutBtn" class="nav-link hidden">Sign out</button>
       </div>
     </header>
 
     <main class="admin-workspace">
-      <section id="loginCard" class="card" style="max-width:380px;margin:40px auto;width:100%">
+      <section id="loginCard" class="card login-card">
+        <div class="login-head">
+          <span class="login-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          </span>
+          <h1>Admin sign in</h1>
+          <p>Manage access keys, quotas, and IP activity.</p>
+        </div>
         <div class="field">
-          <label for="adminPasswordInput">Admin Password</label>
-          <input id="adminPasswordInput" type="password" placeholder="Enter GFORM_ADMIN_PASSWORD">
+          <label for="adminPasswordInput">Admin password</label>
+          <input id="adminPasswordInput" type="password" placeholder="Enter GFORM_ADMIN_PASSWORD" autocomplete="current-password">
         </div>
         <div id="adminConfigWarn" class="inline-note is-err hidden"></div>
         <div id="loginError" class="inline-note is-err hidden"></div>
-        <button type="button" id="loginBtn" class="btn btn-primary">Sign In</button>
+        <button type="button" id="loginBtn" class="btn btn-primary btn-full">Sign in</button>
       </section>
 
-      <section id="adminDashboard" class="stack hidden">
+      <section id="adminDashboard" class="stack stack-lg hidden">
         <div id="ephemeralWarn" class="banner banner-warn hidden">
           Running on Vercel without <code>TURSO_DATABASE_URL</code> / <code>TURSO_AUTH_TOKEN</code>: database uses ephemeral <code>/tmp</code> storage and will reset across cold starts. Configure Turso env vars in Vercel for persistent keys and IP logs.
         </div>
 
-        <div class="card">
-          <div class="metrics" style="padding-bottom:0">
-            <div class="metric">
-              <span class="metric-label">Pending</span>
-              <span id="statPending" class="metric-val">0</span>
-            </div>
-            <div class="metric">
-              <span class="metric-label">Active</span>
-              <span id="statActive" class="metric-val is-ok">0</span>
-            </div>
-            <div class="metric">
-              <span class="metric-label">Revoked</span>
-              <span id="statRevoked" class="metric-val is-err">0</span>
-            </div>
-            <div class="metric">
-              <span class="metric-label">Total Runs</span>
-              <span id="statRuns" class="metric-val">0</span>
-            </div>
-            <div class="metric">
-              <span class="metric-label">IP Alerts</span>
-              <span id="statIpAlerts" class="metric-val is-err">0</span>
-            </div>
-            <div class="metric">
-              <span class="metric-label">Storage</span>
-              <span id="statStorage" class="metric-val mono">-</span>
-            </div>
-            <div class="metric-actions">
-              <label class="toggle-check subtle" for="autoRefreshToggle">
-                <input id="autoRefreshToggle" type="checkbox" checked>
-                <span>Auto-refresh (10s)</span>
-              </label>
-              <button type="button" id="refreshAdminBtn" class="btn btn-xs btn-ghost">Refresh</button>
-            </div>
+        <div class="dash-head">
+          <div class="page-intro">
+            <h1>Dashboard</h1>
+            <p>Approve keys, set limits, and watch for IP-sharing violations.</p>
+          </div>
+          <div class="metric-actions">
+            <label class="toggle-check subtle" for="autoRefreshToggle">
+              <input id="autoRefreshToggle" type="checkbox" checked>
+              <span>Auto-refresh (10s)</span>
+            </label>
+            <button type="button" id="refreshAdminBtn" class="btn btn-xs btn-ghost">Refresh</button>
+          </div>
+        </div>
+
+        <div class="metrics metrics-admin">
+          <div class="metric">
+            <span class="metric-label">Pending</span>
+            <span id="statPending" class="metric-val is-warn">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Active</span>
+            <span id="statActive" class="metric-val is-ok">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Revoked</span>
+            <span id="statRevoked" class="metric-val is-err">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Total runs</span>
+            <span id="statRuns" class="metric-val">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">IP alerts</span>
+            <span id="statIpAlerts" class="metric-val is-err">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Storage</span>
+            <span id="statStorage" class="metric-val metric-val-sm mono">-</span>
           </div>
         </div>
 
         <div class="card">
-          <div class="label-row">
-            <strong style="font-size:13px">Issue Pre-Authorized Key</strong>
-            <span class="muted-note">Set Max IPs = 1 to prevent sharing/reselling</span>
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Issue pre-authorized key</h2>
+              <p class="muted-note">Set Max IPs to 1 to prevent sharing or reselling.</p>
+            </div>
           </div>
-          <div class="row-inline" style="flex-wrap:wrap">
-            <div class="field" style="flex:2;min-width:160px">
-              <label for="newKeyLabel">User / Label</label>
+          <div class="issue-grid">
+            <div class="field issue-label">
+              <label for="newKeyLabel">User / label</label>
               <input id="newKeyLabel" type="text" placeholder="e.g. Juan Dela Cruz">
             </div>
-            <div class="field" style="width:110px">
+            <div class="field">
               <label for="newKeyMaxIps">Max IPs</label>
               <input id="newKeyMaxIps" type="number" min="0" value="1">
             </div>
-            <div class="field" style="width:120px">
-              <label for="newKeyMaxRuns">Max Runs (0=∞)</label>
+            <div class="field">
+              <label for="newKeyMaxRuns">Max runs (0 = ∞)</label>
               <input id="newKeyMaxRuns" type="number" min="0" value="500">
             </div>
-            <button type="button" id="issueKeyBtn" class="btn btn-primary">Create Active Key</button>
+            <button type="button" id="issueKeyBtn" class="btn btn-primary issue-btn">Create active key</button>
           </div>
           <div id="issuedKeyResult" class="inline-note is-ok hidden"></div>
         </div>
 
         <div class="card">
-          <div class="label-row">
-            <strong style="font-size:13px">Access Keys</strong>
-            <div class="preset-links" id="statusFilters">
+          <div class="card-head">
+            <h2 class="card-title">Access keys</h2>
+            <div class="segmented" id="statusFilters" role="group" aria-label="Filter keys by status">
               <button type="button" class="text-chip active" data-status="all">All</button>
               <button type="button" class="text-chip" data-status="pending">Pending</button>
               <button type="button" class="text-chip" data-status="active">Active</button>
@@ -116,8 +132,8 @@
                   <th>User / Key</th>
                   <th>Status</th>
                   <th>Runs</th>
-                  <th>IP Lock (Bound / Max)</th>
-                  <th>Last IP &amp; Seen</th>
+                  <th>IP lock (bound / max)</th>
+                  <th>Last IP &amp; seen</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -127,11 +143,11 @@
         </div>
 
         <div class="card">
-          <div class="label-row">
-            <strong style="font-size:13px">Usage &amp; IP Activity Monitor</strong>
+          <div class="card-head">
+            <h2 class="card-title">Usage &amp; IP activity</h2>
             <div class="preset-links">
               <span id="logFilterLabel" class="muted-note"></span>
-              <button type="button" id="clearLogFilterBtn" class="text-chip hidden">Show All</button>
+              <button type="button" id="clearLogFilterBtn" class="text-chip hidden">Show all</button>
             </div>
           </div>
           <div class="data-table-wrap">
@@ -144,7 +160,7 @@
                   <th>Action</th>
                   <th>Status</th>
                   <th>Runs</th>
-                  <th>Target &amp; Details</th>
+                  <th>Target &amp; details</th>
                 </tr>
               </thead>
               <tbody id="logsTableBody"></tbody>
