@@ -103,17 +103,6 @@
                 <input id="concurrency" type="number" min="1" max="8" value="1" title="Parallel worker threads (1-8)">
               </div>
             </div>
-
-            <label class="switch-row" for="dryRunToggle">
-              <span class="switch-copy">
-                <span class="switch-label">Dry run</span>
-                <span id="dryRunHint" class="switch-hint">Safe mode: nothing is submitted</span>
-              </span>
-              <span class="switch-control">
-                <input id="dryRunToggle" type="checkbox" checked aria-describedby="dryRunHint">
-                <span class="switch-track" aria-hidden="true"></span>
-              </span>
-            </label>
           </div>
 
           <div class="sidebar-section gated">
@@ -209,7 +198,7 @@
               </div>
               <div class="mini-progress-track" aria-hidden="true"><div id="miniProgressFill" class="mini-progress-fill"></div></div>
             </div>
-            <button type="button" id="startBtn" class="btn btn-primary btn-full">Start dry run</button>
+            <button type="button" id="startBtn" class="btn btn-primary btn-full is-live">Run automation</button>
             <div class="actions-secondary">
               <button type="button" id="inspectBtn" class="btn btn-ghost">Inspect form</button>
               <button type="button" id="previewBtn" class="btn btn-ghost">Preview AI</button>
@@ -342,15 +331,15 @@
   <dialog id="runConfirmDialog" class="dialog" aria-labelledby="runConfirmTitle">
     <form method="dialog" class="dialog-body">
       <div class="dialog-head">
-        <span id="runConfirmBadge" class="pill pill-ok">Dry run</span>
-        <h2 id="runConfirmTitle">Start dry run?</h2>
-        <p id="runConfirmSub" class="muted-note">Review the job before it starts.</p>
+        <span id="runConfirmBadge" class="pill pill-warn">Live</span>
+        <h2 id="runConfirmTitle">Start live run?</h2>
+        <p id="runConfirmSub" class="muted-note">Responses will be submitted to the target form(s).</p>
       </div>
       <dl id="runConfirmSummary" class="summary-list"></dl>
       <div id="runConfirmWarn" class="banner banner-warn hidden"></div>
       <div class="dialog-actions">
         <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
-        <button type="submit" value="confirm" id="runConfirmBtn" class="btn btn-primary">Start</button>
+        <button type="submit" value="confirm" id="runConfirmBtn" class="btn btn-primary is-live">Start</button>
       </div>
     </form>
   </dialog>

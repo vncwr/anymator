@@ -53,7 +53,6 @@ const els = {
   concurrency: document.getElementById("concurrency"),
   delaySeconds: document.getElementById("delaySeconds"),
   jitterSeconds: document.getElementById("jitterSeconds"),
-  dryRunToggle: document.getElementById("dryRunToggle"),
   userInput: document.getElementById("userInput"),
   diversityMode: document.getElementById("diversityMode"),
   batchSize: document.getElementById("batchSize"),
@@ -81,7 +80,6 @@ const els = {
   exportJsonBtn: document.getElementById("exportJsonBtn"),
   exportCsvBtn: document.getElementById("exportCsvBtn"),
   lockNote: document.getElementById("lockNote"),
-  dryRunHint: document.getElementById("dryRunHint"),
   miniProgress: document.getElementById("miniProgress"),
   miniProgressLabel: document.getElementById("miniProgressLabel"),
   miniProgressText: document.getElementById("miniProgressText"),
@@ -240,17 +238,6 @@ function requireUnlocked() {
   return false;
 }
 
-function updateDryRunUI() {
-  const dry = els.dryRunToggle.checked;
-  if (els.startBtn && !els.startBtn.classList.contains("is-loading")) {
-    els.startBtn.textContent = dry ? "Start dry run" : "Run automation";
-  }
-  els.startBtn?.classList.toggle("is-live", !dry);
-  if (els.dryRunHint) {
-    els.dryRunHint.textContent = dry ? "Safe mode: nothing is submitted" : "Live: responses will be submitted";
-    els.dryRunHint.classList.toggle("is-live", !dry);
-  }
-}
 
 function updateMiniProgress(completed, total, label) {
   if (!els.miniProgress) return;
@@ -437,7 +424,6 @@ function saveLocalSettings(syncDefault = true) {
     runs_per_form: els.runsPerForm.value,
     delay_seconds: els.delaySeconds.value,
     jitter_seconds: els.jitterSeconds.value,
-    dry_run: els.dryRunToggle.checked,
     user_input: els.userInput.value,
     overrides_by_url: state.overridesByUrl,
     distributions_by_url: state.distributionsByUrl,
@@ -503,7 +489,6 @@ function loadLocalSettings() {
       if (saved.runs_per_form) els.runsPerForm.value = saved.runs_per_form;
       if (saved.delay_seconds !== undefined) els.delaySeconds.value = saved.delay_seconds;
       if (saved.jitter_seconds !== undefined) els.jitterSeconds.value = saved.jitter_seconds;
-      if (saved.dry_run !== undefined) els.dryRunToggle.checked = Boolean(saved.dry_run);
       if (saved.user_input !== undefined) els.userInput.value = saved.user_input;
       updateChecklist();
       if (saved.overrides_by_url && typeof saved.overrides_by_url === "object") {
@@ -542,7 +527,6 @@ async function initBackend() {
     if (health.ai_model) state.aiModelName = health.ai_model;
 
     loadLocalSettings();
-    updateDryRunUI();
     updateAiStatus();
     await verifyCurrentKey(true);
     updateDocumentTitle();
@@ -1338,11 +1322,10 @@ els.requestKeyBtn.addEventListener("click", async () => {
   (el) => el && el.addEventListener("change", () => saveLocalSettings(true))
 );
 
-[els.formUrls, els.runsPerForm, els.delaySeconds, els.jitterSeconds, els.dryRunToggle, els.userInput].forEach(
+[els.formUrls, els.runsPerForm, els.delaySeconds, els.jitterSeconds, els.userInput].forEach(
   (el) => el.addEventListener("change", () => saveLocalSettings(false))
 );
 els.formUrls.addEventListener("input", () => updateChecklist());
-els.dryRunToggle.addEventListener("change", updateDryRunUI);
 
 document.querySelectorAll(".text-chip[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -1516,44 +1499,35 @@ function buildRunSummary() {
   const delaySec = Math.max(0, Number(els.delaySeconds.value || 0));
   const jitterSec = Math.max(0, Number(els.jitterSeconds.value || 0));
   const batch = Math.max(1, Math.min(8, Number(els.batchSize.value || 4)));
-  const dryRun = els.dryRunToggle.checked;
   const total = urls.length * runsPerForm;
   const chunks = urls.length * Math.ceil(runsPerForm / batch);
-  // Rough planning estimate: ~6s per AI batch call plus inter-batch pacing for live runs.
-  const perChunkSec = 6 + (dryRun ? 0 : delaySec + jitterSec / 2);
+  // Rough planning estimate: ~6s per AI batch call plus inter-batch pacing.
+  const perChunkSec = 6 + delaySec + jitterSec / 2;
   const estSec = Math.ceil(chunks / Math.min(concurrency, chunks || 1)) * perChunkSec;
-  return { urls, runsPerForm, concurrency, delaySec, jitterSec, dryRun, total, estSec };
+  return { urls, runsPerForm, concurrency, delaySec, jitterSec, total, estSec };
 }
 
 function openRunConfirm() {
   const sum = buildRunSummary();
   const ai = `Azure OpenAI · ${state.aiModelName}`;
   const rows = [
-    ["Mode", sum.dryRun ? "Dry run (nothing submitted)" : "Live submissions"],
     ["Forms", String(sum.urls.length)],
     ["Runs per form", String(sum.runsPerForm)],
     ["Total responses", String(sum.total)],
     ["Workers", String(sum.concurrency)],
     ["AI", ai],
-    ["Pacing", sum.dryRun ? "Skipped in dry run" : `${sum.delaySec}s delay + up to ${sum.jitterSec}s jitter`],
+    ["Pacing", `${sum.delaySec}s delay + up to ${sum.jitterSec}s jitter`],
     ["Estimated time", `~${formatDuration(sum.estSec)}`],
   ];
   els.runConfirmSummary.innerHTML = rows
     .map(([k, v]) => `<div class="summary-row"><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`)
     .join("");
-  els.runConfirmBadge.className = `pill ${sum.dryRun ? "pill-ok" : "pill-warn"}`;
-  els.runConfirmBadge.textContent = sum.dryRun ? "Dry run" : "Live";
-  els.runConfirmTitle.textContent = sum.dryRun ? "Start dry run?" : "Start live run?";
-  els.runConfirmSub.textContent = sum.dryRun
-    ? "Responses are generated and validated, but not submitted."
-    : "Responses will be submitted to the target form(s).";
-  els.runConfirmBtn.textContent = sum.dryRun ? "Start dry run" : `Submit ${sum.total} response(s)`;
-  els.runConfirmBtn.classList.toggle("is-live", !sum.dryRun);
+  els.runConfirmBtn.textContent = `Submit ${sum.total} response(s)`;
 
   const keyRec = state.keyRecord;
   const remaining = keyRec && keyRec.max_runs > 0 ? keyRec.max_runs - Number(keyRec.runs_used || 0) : Infinity;
   const warnings = [];
-  if (!sum.dryRun && sum.total >= 100) warnings.push(`This is a large live job (${sum.total} responses).`);
+  if (sum.total >= 100) warnings.push(`This is a large live job (${sum.total} responses).`);
   if (sum.total > remaining) warnings.push(`Your key has ${remaining} run(s) left; the job may stop early.`);
   els.runConfirmWarn.textContent = warnings.join(" ");
   els.runConfirmWarn.classList.toggle("hidden", !warnings.length);
@@ -1588,7 +1562,6 @@ async function startRun() {
   const concurrency = Math.max(1, Math.min(8, Number(els.concurrency.value || 1)));
   const delaySec = Math.max(0, Number(els.delaySeconds.value || 0));
   const jitterSec = Math.max(0, Number(els.jitterSeconds.value || 0));
-  const dryRun = els.dryRunToggle.checked;
   const aiPayload = getAiPayload();
   const totalTarget = urls.length * runsPerForm;
   saveLocalSettings(false);
@@ -1598,7 +1571,7 @@ async function startRun() {
   state.runRecords = [];
   els.liveLog.innerHTML = "";
   els.runRecords.innerHTML = "";
-  els.jobStatus.textContent = dryRun ? "Dry run" : "Running";
+  els.jobStatus.textContent = "Running";
   els.jobProgressText.textContent = `0 / ${totalTarget}`;
   els.jobSuccessCount.textContent = "0";
   els.jobFailCount.textContent = "0";
@@ -1606,7 +1579,7 @@ async function startRun() {
   els.exportJsonBtn.disabled = true;
   els.exportCsvBtn.disabled = true;
   setRunningState(true);
-  updateMiniProgress(0, totalTarget, dryRun ? "Dry run" : "Submitting");
+  updateMiniProgress(0, totalTarget, "Submitting");
   switchTab("runner", true);
 
   let completed = 0;
@@ -1765,7 +1738,7 @@ async function startRun() {
                   schema: task.schema,
                   count: task.count,
                   start_run_index: task.startRunIndex,
-                  dry_run: dryRun,
+                  dry_run: false,
                   user_input: els.userInput.value,
                   overrides: task.overrides,
                   overrides_list: task.overridesList || undefined,
@@ -1872,7 +1845,7 @@ async function startRun() {
           }
           if (aborted) break;
 
-          if (!dryRun && !state.stopRequested && (delaySec > 0 || jitterSec > 0)) {
+          if (!state.stopRequested && (delaySec > 0 || jitterSec > 0)) {
             const waitMs = Math.round((delaySec + Math.random() * jitterSec) * 1000);
             if (waitMs > 0) await sleepAbortable(waitMs, ctrl.signal);
           }
@@ -1952,6 +1925,5 @@ els.exportCsvBtn.addEventListener("click", () => {
   downloadBlob(`gform-results-${Date.now()}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
 });
 
-updateDryRunUI();
 applyLockState();
 initBackend();
