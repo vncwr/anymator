@@ -1154,7 +1154,9 @@ function appendRunRecord(rec) {
 }
 
 function setRunningState(running) {
+  const changed = state.running !== running;
   state.running = running;
+  if (changed) sendPresence();
   els.startBtn.classList.toggle("hidden", running);
   els.stopBtn.classList.toggle("hidden", !running);
   els.inspectBtn.disabled = running;
@@ -1927,3 +1929,37 @@ els.exportCsvBtn.addEventListener("click", () => {
 
 applyLockState();
 initBackend();
+
+// ---------- Presence heartbeat (feeds the admin Live view) ----------
+
+const PRESENCE_ID_KEY = "gform_visitor_id";
+
+function getVisitorId() {
+  try {
+    let id = localStorage.getItem(PRESENCE_ID_KEY);
+    if (!id || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
+      id = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/[^A-Za-z0-9_-]/g, "");
+      localStorage.setItem(PRESENCE_ID_KEY, id);
+    }
+    return id;
+  } catch {
+    return "";
+  }
+}
+
+function sendPresence() {
+  const visitorId = getVisitorId();
+  if (!visitorId) return;
+  fetch("/api/presence", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ visitor_id: visitorId, state: state.running ? "running" : "idle" }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+sendPresence();
+setInterval(sendPresence, 30000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) sendPresence();
+});

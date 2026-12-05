@@ -2199,7 +2199,7 @@ select {
 /* View tabs */
 .adm-tabs {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 2px;
   padding: 3px;
   border-radius: 11px;
@@ -2549,6 +2549,245 @@ select {
 .log-detail dd {
   text-align: left;
   font-weight: 500;
+}
+
+/* Live users */
+.live-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+  vertical-align: 1px;
+}
+
+.adm-sum.tone-live {
+  cursor: pointer;
+}
+
+.adm-sum.tone-live.is-attention .live-dot,
+.live-stat.is-primary .live-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent);
+  animation: live-pulse 2s ease-out infinite;
+}
+
+.adm-sum.tone-live.is-attention b {
+  color: var(--ok);
+}
+
+@keyframes live-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); }
+  70% { box-shadow: 0 0 0 6px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.adm-count-live.is-on,
+.adm-tab.active .adm-count-live.is-on {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.live-stats {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr;
+  gap: 8px;
+}
+
+.live-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.live-stat.is-primary {
+  border-color: color-mix(in srgb, var(--ok) 30%, var(--line));
+  background: linear-gradient(180deg, var(--ok-bg), var(--surface) 75%);
+}
+
+.live-stat-k {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-stat b {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.live-stat-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.live-chart-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.live-chart-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.live-chart-head .section-label {
+  margin: 0;
+}
+
+.live-chart {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  align-items: end;
+  gap: 3px;
+  height: 84px;
+  border-bottom: 1px solid var(--line);
+}
+
+.live-bar {
+  display: flex;
+  align-items: flex-end;
+  height: 100%;
+}
+
+.live-bar i {
+  display: block;
+  width: 100%;
+  min-height: 2px;
+  border-radius: 3px 3px 0 0;
+  background: color-mix(in srgb, var(--accent) 45%, var(--sunken));
+  transition: height 0.3s ease;
+}
+
+.live-bar.is-now i {
+  background: var(--accent);
+}
+
+.live-bar:hover i {
+  background: var(--accent);
+}
+
+.live-chart-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.live-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 60px;
+  padding: 10px 12px;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.live-item[data-key] {
+  cursor: pointer;
+}
+
+.live-item[data-key]:hover {
+  border-color: var(--line-strong);
+}
+
+.live-item .adm-avatar {
+  position: relative;
+}
+
+.adm-avatar.is-guest {
+  background: var(--sunken);
+  color: var(--muted);
+}
+
+.live-presence {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid var(--surface);
+  background: var(--faint);
+}
+
+.live-item.is-online .live-presence {
+  background: var(--ok);
+}
+
+.live-item.is-running .live-presence {
+  background: var(--accent);
+}
+
+.live-item.is-away {
+  opacity: 0.7;
+}
+
+.live-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.live-main strong {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-sub {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.live-seen {
+  font-size: 11.5px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.live-note {
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot {
+    animation: none !important;
+  }
 }
 
 .adm-foot {
