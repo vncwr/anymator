@@ -359,6 +359,7 @@ function updateKeyUI(rec, errorMsg = "") {
   }
   updateChecklist();
   updateDocumentTitle();
+  sendPresence();
 }
 
 function updateDocumentTitle(progressLabel = "") {
@@ -408,8 +409,8 @@ function getAiPayload() {
   };
 }
 
-const TAB_STORAGE_KEY = "gform_automator_tab_prefs_v1";
-const DEFAULT_STORAGE_KEY = "gform_automator_prefs";
+const TAB_STORAGE_KEY = "gform_automator_tab_prefs_v2";
+const DEFAULT_STORAGE_KEY = "gform_automator_prefs_v2";
 
 function saveLocalSettings(syncDefault = true) {
   const tabPayload = {
@@ -466,7 +467,21 @@ function loadLocalSettings() {
     if (!raw) {
       raw = localStorage.getItem(DEFAULT_STORAGE_KEY);
     }
-    if (!raw) return;
+    if (!raw) {
+      // Carry over only the access key from legacy v1 prefs so new defaults (Hybrid=ON, Workers=8, Runs=500) apply cleanly.
+      const legacyRaw =
+        sessionStorage.getItem("gform_automator_tab_prefs_v1") ||
+        localStorage.getItem("gform_automator_prefs");
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw);
+        if (legacy && legacy.access_key) {
+          els.accessKeyInput.value = legacy.access_key;
+          state.accessKey = legacy.access_key;
+        }
+      }
+      saveLocalSettings(true);
+      return;
+    }
     const saved = JSON.parse(raw);
     if (saved.access_key !== undefined) {
       els.accessKeyInput.value = saved.access_key;
@@ -486,7 +501,11 @@ function loadLocalSettings() {
     }
     if (fromTab) {
       if (saved.form_urls !== undefined) els.formUrls.value = saved.form_urls;
-      if (saved.runs_per_form) els.runsPerForm.value = saved.runs_per_form;
+      if (saved.runs_per_form) {
+        const targetRunVal = String(saved.runs_per_form);
+        const hasOpt = [...(els.runsPerForm.options || [])].some((o) => o.value === targetRunVal);
+        if (hasOpt) els.runsPerForm.value = targetRunVal;
+      }
       if (saved.delay_seconds !== undefined) els.delaySeconds.value = saved.delay_seconds;
       if (saved.jitter_seconds !== undefined) els.jitterSeconds.value = saved.jitter_seconds;
       if (saved.user_input !== undefined) els.userInput.value = saved.user_input;
@@ -1047,13 +1066,15 @@ els.inspectorContent.addEventListener("change", (e) => {
   refreshQuotaBoxEl(url, key);
 });
 
-els.runsPerForm?.addEventListener("input", () => {
-  els.inspectorContent.querySelectorAll(".quota-box").forEach((box) => {
-    const url = box.dataset.url;
-    const key = box.dataset.key;
-    if (getFieldDistributions(url, key).length) {
-      refreshQuotaBoxEl(url, key);
-    }
+["input", "change"].forEach((evt) => {
+  els.runsPerForm?.addEventListener(evt, () => {
+    els.inspectorContent.querySelectorAll(".quota-box").forEach((box) => {
+      const url = box.dataset.url;
+      const key = box.dataset.key;
+      if (getFieldDistributions(url, key).length) {
+        refreshQuotaBoxEl(url, key);
+      }
+    });
   });
 });
 
@@ -1932,14 +1953,14 @@ initBackend();
 
 // ---------- Presence heartbeat (feeds the admin Live view) ----------
 
-const PRESENCE_ID_KEY = "gform_visitor_id";
+const PRESENCE_ID_KEY = "gform_tab_visitor_id";
 
 function getVisitorId() {
   try {
-    let id = localStorage.getItem(PRESENCE_ID_KEY);
+    let id = sessionStorage.getItem(PRESENCE_ID_KEY);
     if (!id || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
       id = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/[^A-Za-z0-9_-]/g, "");
-      localStorage.setItem(PRESENCE_ID_KEY, id);
+      sessionStorage.setItem(PRESENCE_ID_KEY, id);
     }
     return id;
   } catch {
@@ -1947,19 +1968,21 @@ function getVisitorId() {
   }
 }
 
-function sendPresence() {
+function sendPresence(overrideState = "") {
   const visitorId = getVisitorId();
   if (!visitorId) return;
+  const nextState = overrideState || (state.running ? "running" : "idle");
   fetch("/api/presence", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ visitor_id: visitorId, state: state.running ? "running" : "idle" }),
+    body: JSON.stringify({ visitor_id: visitorId, state: nextState }),
     keepalive: true,
   }).catch(() => {});
 }
 
 sendPresence();
-setInterval(sendPresence, 30000);
+setInterval(() => sendPresence(), 20000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) sendPresence();
 });
+window.addEventListener("pagehide", () => sendPresence("offline"));

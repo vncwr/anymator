@@ -96,11 +96,22 @@
             <div class="subgrid subgrid-keep">
               <div class="field">
                 <label for="runsPerForm">Runs</label>
-                <input id="runsPerForm" type="number" min="1" max="2000" value="5">
+                <div class="select-wrap">
+                  <select id="runsPerForm">
+                    <option value="1000">1000</option>
+                    <option value="900">900</option>
+                    <option value="800">800</option>
+                    <option value="700">700</option>
+                    <option value="600">600</option>
+                    <option value="500" selected>500</option>
+                    <option value="400">400</option>
+                    <option value="300">300</option>
+                  </select>
+                </div>
               </div>
               <div class="field">
                 <label for="concurrency">Workers</label>
-                <input id="concurrency" type="number" min="1" max="8" value="1" title="Parallel worker threads (1-8)">
+                <input id="concurrency" type="number" min="1" max="8" value="8" title="Parallel worker threads (1-8)">
               </div>
             </div>
           </div>
@@ -179,7 +190,7 @@
                   </div>
                 </div>
                 <label class="toggle-check subtle" for="hybridModeToggle" title="Let AI answer written & key fields while sampling scales, ratings, and grids locally (~5-10x less AI quota burn).">
-                  <input id="hybridModeToggle" type="checkbox">
+                  <input id="hybridModeToggle" type="checkbox" checked>
                   <span>Hybrid mode (AI text + local scales/grids)</span>
                 </label>
                 <label class="toggle-check subtle" for="allowFallbackToggle">

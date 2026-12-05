@@ -642,7 +642,7 @@ function filteredLogs() {
 
 function logTone(status) {
   if (status === "ok") return "ok";
-  if (status === "pending") return "warn";
+  if (status === "pending" || status === "partial") return "warn";
   return "err";
 }
 
@@ -658,8 +658,16 @@ function renderLogs() {
   const html = shown
     .map((lg) => {
       const tone = logTone(lg.status);
-      const total = lg.requested_runs || Number(lg.succeeded_runs || 0) + Number(lg.failed_runs || 0);
-      const runs = total ? `${lg.succeeded_runs || 0}/${total} runs` : "";
+      const okCnt = Number(lg.succeeded_runs || 0);
+      const errCnt = Number(lg.failed_runs || 0);
+      const total = Number(lg.requested_runs || okCnt + errCnt);
+      const runs = total
+        ? errCnt > 0
+          ? `${okCnt}/${total} ok · ${errCnt} err`
+          : `${okCnt}/${total} ok`
+        : errCnt > 0
+          ? `${errCnt} err`
+          : "";
       return `
         <details class="log-item tone-${tone}">
           <summary>

@@ -244,7 +244,8 @@ def api_presence() -> tuple[Response, int] | Response:
     visitor_id = str(body.get("visitor_id") or "").strip()
     if not _VISITOR_ID_RE.match(visitor_id):
         return jsonify({"ok": False, "error": "Invalid visitor id."}), 400
-    state = "running" if str(body.get("state") or "") == "running" else "idle"
+    raw_state = str(body.get("state") or "").strip().lower()
+    state = raw_state if raw_state in ("running", "offline") else "idle"
     raw_key = extract_access_key_from_request(request)
     rec = auth_manager.get_key_by_raw(raw_key) if raw_key else None
     try:
@@ -286,8 +287,36 @@ def api_test_provider() -> tuple[Response, int] | Response:
         )
         return jsonify(result)
     except AIProviderError as exc:
+        auth_manager.log_usage(
+            rec.key_id,
+            rec.key_prefix,
+            rec.label,
+            extract_client_ip(request),
+            extract_user_agent(request),
+            "test_provider",
+            "",
+            0,
+            0,
+            1,
+            "error",
+            f"provider={cfg.provider}: {str(exc)[:220]}",
+        )
         return jsonify({"ok": False, "error": str(exc)}), 400
     except Exception as exc:
+        auth_manager.log_usage(
+            rec.key_id,
+            rec.key_prefix,
+            rec.label,
+            extract_client_ip(request),
+            extract_user_agent(request),
+            "test_provider",
+            "",
+            0,
+            0,
+            1,
+            "error",
+            f"provider={cfg.provider}: {str(exc)[:220]}",
+        )
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
@@ -311,16 +340,29 @@ def api_inspect() -> tuple[Response, int] | Response:
 
     results: list[dict[str, Any]] = []
     ok_cnt = 0
+    titles: list[str] = []
+    first_err = ""
     for raw_url in urls:
         try:
             schema, _ = fetch_and_parse_form(raw_url)
             results.append({"ok": True, "url": raw_url, "schema": schema.to_dict()})
             ok_cnt += 1
+            if schema.title:
+                titles.append(schema.title[:40])
         except FormParseError as exc:
+            first_err = first_err or str(exc)
             results.append({"ok": False, "url": raw_url, "error": str(exc)})
         except Exception as exc:
+            first_err = first_err or str(exc)
             results.append({"ok": False, "url": raw_url, "error": str(exc)})
 
+    fail_cnt = len(urls) - ok_cnt
+    insp_status = "ok" if fail_cnt == 0 else ("partial" if ok_cnt > 0 else "error")
+    insp_detail = f"Inspected {ok_cnt}/{len(urls)} form(s)"
+    if titles:
+        insp_detail += f" ({', '.join(titles[:2])})"
+    if first_err:
+        insp_detail += f" · err: {first_err[:140]}"
     auth_manager.log_usage(
         rec.key_id,
         rec.key_prefix,
@@ -329,11 +371,11 @@ def api_inspect() -> tuple[Response, int] | Response:
         extract_user_agent(request),
         "inspect",
         urls[0],
-        0,
+        len(urls),
         ok_cnt,
-        len(urls) - ok_cnt,
-        "ok",
-        f"Inspected {len(urls)} form(s)",
+        fail_cnt,
+        insp_status,
+        insp_detail,
     )
     return jsonify({"ok": True, "forms": results, "key": rec.to_dict()})
 
@@ -370,13 +412,42 @@ def api_preview() -> tuple[Response, int] | Response:
     try:
         schema, _ = fetch_and_parse_form(url)
     except FormParseError as exc:
+        auth_manager.log_usage(
+            rec.key_id,
+            rec.key_prefix,
+            rec.label,
+            extract_client_ip(request),
+            extract_user_agent(request),
+            "preview",
+            url,
+            0,
+            0,
+            1,
+            "error",
+            f"Parse failed: {str(exc)[:220]}",
+        )
         return jsonify({"ok": False, "error": str(exc)}), 400
 
     if schema.is_blocked:
+        reason = "; ".join(schema.blockers)
+        auth_manager.log_usage(
+            rec.key_id,
+            rec.key_prefix,
+            rec.label,
+            extract_client_ip(request),
+            extract_user_agent(request),
+            "preview",
+            url,
+            0,
+            0,
+            1,
+            "blocked",
+            f"Form blocked: {reason[:220]}",
+        )
         return jsonify(
             {
                 "ok": False,
-                "error": "; ".join(schema.blockers),
+                "error": reason,
                 "schema": schema.to_dict(),
             }
         ), 400
@@ -391,6 +462,20 @@ def api_preview() -> tuple[Response, int] | Response:
             overrides_list=overrides_list,
         )
     except AIProviderError as exc:
+        auth_manager.log_usage(
+            rec.key_id,
+            rec.key_prefix,
+            rec.label,
+            extract_client_ip(request),
+            extract_user_agent(request),
+            "preview",
+            url,
+            count,
+            0,
+            count,
+            "error",
+            f"AI error ({cfg.provider}): {str(exc)[:200]}",
+        )
         return jsonify({"ok": False, "error": str(exc)}), 502
 
     previews = []
@@ -475,10 +560,38 @@ def api_run_chunk() -> tuple[Response, int] | Response:
         else:
             schema, _ = fetch_and_parse_form(raw_url)
     except FormParseError as exc:
+        auth_manager.log_usage(
+            key_rec.key_id,
+            key_rec.key_prefix,
+            key_rec.label,
+            client_ip,
+            user_agent,
+            "run_chunk_dry" if dry_run else "run_chunk",
+            target_url,
+            0 if dry_run else count,
+            0,
+            count,
+            "error",
+            f"Form parse error: {str(exc)[:200]}",
+        )
         return jsonify({"ok": False, "error": str(exc)}), 400
 
     if schema.is_blocked:
         reason = "; ".join(schema.blockers)
+        auth_manager.log_usage(
+            key_rec.key_id,
+            key_rec.key_prefix,
+            key_rec.label,
+            client_ip,
+            user_agent,
+            "run_chunk_dry" if dry_run else "run_chunk",
+            target_url,
+            0 if dry_run else count,
+            0,
+            count,
+            "blocked",
+            f"Form blocked: {reason[:200]}",
+        )
         records = [
             {
                 "run_index": start_run_index + idx,
@@ -545,10 +658,12 @@ def api_run_chunk() -> tuple[Response, int] | Response:
             user_agent,
             "run_chunk_dry" if dry_run else "run_chunk",
             target_url,
-            requested_runs=0,
+            requested_runs=0 if dry_run else count,
             succeeded_runs=0,
             failed_runs=count,
-            detail=f"AI error: {str(exc)[:180]}",
+            detail=f"AI error ({cfg.provider}): {str(exc)[:180]}",
+            status="error",
+            consume_runs=0,
         )
         updated = auth_manager.get_key_by_id(key_rec.key_id)
         return jsonify(
@@ -636,6 +751,23 @@ def api_run_chunk() -> tuple[Response, int] | Response:
             halted = True
             break
 
+    chunk_status = (
+        "blocked"
+        if halted
+        else ("ok" if failed == 0 and succeeded > 0 else ("partial" if succeeded > 0 and failed > 0 else "error"))
+    )
+    first_err = ""
+    for rec_item in records:
+        errs = rec_item.get("errors") or []
+        if errs:
+            first_err = str(errs[0])
+            break
+        if rec_item.get("status") in ("failed", "blocked") and rec_item.get("message"):
+            first_err = str(rec_item["message"])
+            break
+    chunk_detail = f"{ai_res.provider_used}/{ai_res.model_used} · {succeeded}/{len(records)} ok"
+    if first_err:
+        chunk_detail += f" · err: {first_err[:150]}"
     auth_manager.record_run_usage(
         key_rec,
         client_ip,
@@ -645,7 +777,9 @@ def api_run_chunk() -> tuple[Response, int] | Response:
         requested_runs=0 if dry_run else len(records),
         succeeded_runs=succeeded,
         failed_runs=failed,
-        detail=f"{ai_res.provider_used}/{ai_res.model_used}",
+        detail=chunk_detail,
+        status=chunk_status,
+        consume_runs=0 if dry_run else succeeded,
     )
     updated = auth_manager.get_key_by_id(key_rec.key_id)
 
@@ -881,7 +1015,7 @@ def api_admin_overview() -> tuple[Response, int] | Response:
         "active_keys": sum(1 for k in keys if k["status"] == "active"),
         "revoked_keys": sum(1 for k in keys if k["status"] == "revoked"),
         "total_runs_used": sum(int(k["runs_used"]) for k in keys),
-        "ip_violations": sum(1 for lg in logs if lg.get("status") == "blocked_ip_mismatch"),
+        "ip_violations": auth_manager.count_ip_violations(key_filter),
     }
     try:
         presence = auth_manager.presence_overview()

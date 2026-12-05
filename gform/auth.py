@@ -350,10 +350,13 @@ class AuthManager:
         succeeded_runs: int,
         failed_runs: int,
         detail: str = "",
+        status: str = "ok",
+        consume_runs: int | None = None,
     ) -> None:
         self.store.ensure_schema()
         now = time.time()
-        delta = max(0, requested_runs)
+        delta = max(0, consume_runs if consume_runs is not None else succeeded_runs)
+        clean_status = (status or "ok").strip() or "ok"
         self.store.execute_many(
             [
                 (
@@ -365,7 +368,7 @@ class AuthManager:
                     INSERT INTO usage_logs (
                         key_id, key_prefix, label, client_ip, user_agent, action,
                         target_url, requested_runs, succeeded_runs, failed_runs, status, detail, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rec.key_id,
@@ -378,6 +381,7 @@ class AuthManager:
                         requested_runs,
                         succeeded_runs,
                         failed_runs,
+                        clean_status,
                         detail[:300],
                         now,
                     ),
@@ -427,7 +431,7 @@ class AuthManager:
 
     # ---------- Presence (live user monitoring) ----------
 
-    PRESENCE_ONLINE_WINDOW = 90.0
+    PRESENCE_ONLINE_WINDOW = 45.0
 
     def touch_presence(
         self,
@@ -437,10 +441,13 @@ class AuthManager:
         user_agent: str,
         state: str,
     ) -> None:
-        """Record a heartbeat from an open app tab/browser."""
+        """Record a heartbeat (or offline leave signal) from an open app tab."""
         self.store.ensure_schema()
         now = time.time()
         hour = int(now // 3600)
+        is_offline = state == "offline"
+        effective_state = "away" if is_offline else ("running" if state == "running" else "idle")
+        effective_seen = (now - self.PRESENCE_ONLINE_WINDOW - 5.0) if is_offline else now
         stmts: list[tuple[str, tuple[Any, ...]]] = [
             (
                 """
@@ -463,9 +470,9 @@ class AuthManager:
                     rec.label if rec else "",
                     client_ip,
                     user_agent,
-                    state,
+                    effective_state,
                     now,
-                    now,
+                    effective_seen,
                 ),
             ),
             (
@@ -484,9 +491,15 @@ class AuthManager:
         self.store.ensure_schema()
         now = time.time()
         hour = int(now // 3600)
+        cutoff_24h = now - 86400
+        count_rows = self.store.query(
+            "SELECT COUNT(*) AS n FROM presence WHERE last_seen >= ?",
+            (cutoff_24h,),
+        )
+        today_total = int(count_rows[0]["n"]) if count_rows else 0
         rows = self.store.query(
             "SELECT * FROM presence WHERE last_seen >= ? ORDER BY last_seen DESC LIMIT 200",
-            (now - 86400,),
+            (cutoff_24h,),
         )
         hourly_rows = self.store.query(
             "SELECT hour_bucket, COUNT(*) AS n FROM presence_hourly WHERE hour_bucket > ? GROUP BY hour_bucket",
@@ -498,8 +511,9 @@ class AuthManager:
         online_keys: set[str] = set()
         for r in rows:
             last_seen = float(r.get("last_seen") or 0)
-            is_online = now - last_seen <= self.PRESENCE_ONLINE_WINDOW
-            is_running = is_online and r.get("state") == "running"
+            raw_state = str(r.get("state") or "idle")
+            is_online = raw_state != "away" and (now - last_seen <= self.PRESENCE_ONLINE_WINDOW)
+            is_running = is_online and raw_state == "running"
             if is_online:
                 online += 1
                 if r.get("key_id"):
@@ -523,7 +537,7 @@ class AuthManager:
             "online": online,
             "running": running,
             "online_keys": len(online_keys),
-            "today": len(rows),
+            "today": max(today_total, len(rows)),
             "hourly": [{"hour": (h) * 3600, "count": by_hour.get(h, 0)} for h in range(hour - 23, hour + 1)],
             "sessions": sessions,
             "window_seconds": int(self.PRESENCE_ONLINE_WINDOW),
@@ -576,6 +590,17 @@ class AuthManager:
             ]
         )
         return True
+
+    def count_ip_violations(self, key_id: str = "") -> int:
+        self.store.ensure_schema()
+        if key_id.strip():
+            rows = self.store.query(
+                "SELECT COUNT(*) AS n FROM usage_logs WHERE status = 'blocked_ip_mismatch' AND key_id = ?",
+                (key_id.strip(),),
+            )
+        else:
+            rows = self.store.query("SELECT COUNT(*) AS n FROM usage_logs WHERE status = 'blocked_ip_mismatch'")
+        return int(rows[0]["n"]) if rows else 0
 
     def list_usage_logs(self, limit: int = 120, key_id: str = "") -> list[dict[str, Any]]:
         self.store.ensure_schema()

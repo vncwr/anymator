@@ -1770,6 +1770,71 @@ class TestAuthAdminAndVercel(unittest.TestCase):
         self.assertNotEqual(rows_roster[0]["entry.3001"], "Maria Santos")
         self.assertTrue(rows_roster[0]["entry.3002"].endswith("@gmail.com"))
 
+    def test_usage_error_status_succeeded_only_quota_and_presence_offline(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ,
+            {
+                "GFORM_DB_PATH": str(Path(tmpdir) / "live_audit.db"),
+                "TURSO_DATABASE_URL": "",
+                "TURSO_AUTH_TOKEN": "",
+            },
+        ):
+            store = SQLStore()
+            auth = AuthManager(store)
+            raw_key, rec = auth.request_new_key("Test Renter", "10.0.0.1", "Mozilla/5.0")
+            auth.update_key(rec.key_id, status="active", max_ips=1, max_runs=500)
+            active = auth.authorize_request(raw_key, "10.0.0.1", "Mozilla/5.0", "run_chunk", requested_runs=5)
+
+            # Partial chunk: 3 succeeded, 2 failed -> only 3 runs deducted, status='partial'
+            auth.record_run_usage(
+                active,
+                "10.0.0.1",
+                "Mozilla/5.0",
+                "run_chunk",
+                "https://docs.google.com/forms/d/e/test/viewform",
+                requested_runs=5,
+                succeeded_runs=3,
+                failed_runs=2,
+                detail="azure/gpt-4o · 3/5 ok · err: Validation failed",
+                status="partial",
+                consume_runs=3,
+            )
+            # Full failure chunk: 0 succeeded -> 0 runs deducted, status='error'
+            auth.record_run_usage(
+                active,
+                "10.0.0.1",
+                "Mozilla/5.0",
+                "run_chunk",
+                "https://docs.google.com/forms/d/e/test/viewform",
+                requested_runs=4,
+                succeeded_runs=0,
+                failed_runs=4,
+                detail="AI error (azure): 429",
+                status="error",
+                consume_runs=0,
+            )
+            refreshed = auth.get_key_by_id(rec.key_id)
+            assert refreshed is not None
+            self.assertEqual(refreshed.runs_used, 3)
+
+            logs = auth.list_usage_logs(limit=10, key_id=rec.key_id)
+            statuses = [lg["status"] for lg in logs]
+            self.assertIn("error", statuses)
+            self.assertIn("partial", statuses)
+
+            # Presence: running tab -> online=1, running=1; offline beacon -> online=0, running=0, today=1
+            auth.touch_presence("tab_abc12345", refreshed, "10.0.0.1", "Chrome", "running")
+            p1 = auth.presence_overview()
+            self.assertEqual(p1["online"], 1)
+            self.assertEqual(p1["running"], 1)
+            self.assertEqual(p1["today"], 1)
+
+            auth.touch_presence("tab_abc12345", refreshed, "10.0.0.1", "Chrome", "offline")
+            p2 = auth.presence_overview()
+            self.assertEqual(p2["online"], 0)
+            self.assertEqual(p2["running"], 0)
+            self.assertEqual(p2["today"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
