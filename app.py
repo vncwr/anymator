@@ -16,7 +16,7 @@ from gform.ai_engine import (
     PROVIDER_CATALOG,
     AIConfig,
     AIProviderError,
-    APIProfile,
+    default_ai_settings,
     generate_answer_batch,
     list_ollama_models,
     repair_answers_with_ai,
@@ -85,37 +85,16 @@ def handle_api_exception(exc: Exception) -> tuple[Response, int] | Exception:
 
 def _parse_ai_config(payload: dict[str, Any]) -> AIConfig:
     ai_raw = payload.get("ai") if isinstance(payload.get("ai"), dict) else {}
-    raw_pool = ai_raw.get("api_pool") if isinstance(ai_raw.get("api_pool"), list) else []
-    pool: list[APIProfile] = []
-    for entry in raw_pool:
-        if not isinstance(entry, dict):
-            continue
-        prov = str(entry.get("provider") or "").strip().lower()
-        if not prov or prov in ("auto", "pool"):
-            continue
-        pool.append(
-            APIProfile(
-                provider=prov,
-                model=str(entry.get("model") or "").strip(),
-                api_key=str(entry.get("api_key") or "").strip(),
-                base_url=str(entry.get("base_url") or "").strip(),
-                enabled=bool(entry.get("enabled", True)),
-                label=str(entry.get("label") or "").strip(),
-            )
-        )
     raw_id_src = str(ai_raw.get("identity_source") or "roster").strip().lower()
     identity_source = "ai" if raw_id_src == "ai" else "roster"
+    # The AI provider is fixed server-side (Azure endpoint + GFORM_AI_API_KEY); client provider fields are ignored.
     return AIConfig(
-        provider=str(ai_raw.get("provider") or "auto").strip().lower(),
-        model=str(ai_raw.get("model") or "").strip(),
-        api_key=str(ai_raw.get("api_key") or "").strip(),
-        base_url=str(ai_raw.get("base_url") or "").strip(),
+        provider="azure",
         diversity=str(ai_raw.get("diversity") or "varied").strip().lower(),
         batch_size=max(1, min(8, int(ai_raw.get("batch_size") or 4))),
         allow_heuristic_fallback=bool(ai_raw.get("allow_heuristic_fallback", False)),
         hybrid_mode=bool(ai_raw.get("hybrid_mode", False)),
         identity_source=identity_source,
-        api_pool=pool,
     )
 
 
@@ -196,6 +175,8 @@ def health() -> Response:
             "storage": sql_store.backend_name,
             "ephemeral_warning": sql_store.is_ephemeral_vercel,
             "admin_configured": auth_manager.admin_configured,
+            "ai_configured": bool(default_ai_settings()["api_key"]),
+            "ai_model": default_ai_settings()["model"],
             "ollama_models": [] if os.environ.get("VERCEL") else list_ollama_models(),
         }
     )

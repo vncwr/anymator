@@ -139,40 +139,10 @@
 
             <div class="field">
               <div class="label-row">
-                <label for="aiProvider">AI model</label>
+                <span class="label-text">AI model</span>
                 <button type="button" id="testAiBtn" class="link-btn">Test connection</button>
               </div>
-              <div class="select-wrap">
-                <select id="aiProvider"></select>
-              </div>
-              <p id="providerDesc" class="micro-note"></p>
-            </div>
-
-            <div id="providerExtraGroup" class="subgrid hidden">
-              <div class="field">
-                <label for="aiModel">Model</label>
-                <input id="aiModel" type="text" list="ollamaModelsList" placeholder="auto">
-                <datalist id="ollamaModelsList"></datalist>
-              </div>
-              <div id="apiKeyGroup" class="field">
-                <label for="aiApiKey">API Key</label>
-                <input id="aiApiKey" type="password" placeholder="Optional">
-              </div>
-            </div>
-
-            <div id="baseUrlGroup" class="field hidden">
-              <label for="aiBaseUrl">Base URL</label>
-              <input id="aiBaseUrl" type="text" placeholder="http://localhost:11434">
-            </div>
-
-            <div id="apiPoolGroup" class="pool-group hidden">
-              <div class="label-row">
-                <label>API Pool</label>
-                <div class="preset-links">
-                  <button type="button" id="addPoolApiBtn" class="text-chip">+ Add API</button>
-                </div>
-              </div>
-              <div id="poolRows" class="pool-list"></div>
+              <p id="aiStatus" class="micro-note mono">Azure OpenAI · gpt-4o</p>
             </div>
 
             <div id="aiTestResult" class="inline-note hidden"></div>
