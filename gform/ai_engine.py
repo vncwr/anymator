@@ -40,6 +40,13 @@ class AIProviderError(RuntimeError):
 
 PROVIDER_CATALOG: list[dict[str, Any]] = [
     {
+        "id": "azure",
+        "name": "Azure OpenAI (Default)",
+        "requires_key": False,
+        "default_model": "gpt-4o",
+        "description": "Server-configured Azure AI Foundry endpoint (key set via GFORM_AI_API_KEY).",
+    },
+    {
         "id": "auto",
         "name": "Auto Free Cascade (Zero Key)",
         "requires_key": False,
@@ -111,6 +118,19 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "description": "Any OpenAI /v1/chat/completions or /v1/responses endpoint (including Azure AI Foundry).",
     },
 ]
+
+# Default server-side AI endpoint. Only the key must be supplied via environment variables.
+DEFAULT_AI_BASE_URL = "https://ttsfacelessyt-resource.services.ai.azure.com/openai/v1/responses"
+DEFAULT_AI_MODEL = "gpt-4o"
+
+
+def default_ai_settings() -> dict[str, str]:
+    """Resolve the server-configured default AI endpoint from environment variables."""
+    return {
+        "base_url": (os.environ.get("GFORM_AI_BASE_URL") or "").strip() or DEFAULT_AI_BASE_URL,
+        "model": (os.environ.get("GFORM_AI_MODEL") or "").strip() or DEFAULT_AI_MODEL,
+        "api_key": (os.environ.get("GFORM_AI_API_KEY") or "").strip(),
+    }
 
 
 @dataclass(slots=True)
@@ -1548,6 +1568,21 @@ def _invoke_single_provider(
     wait_for_cooldown: bool = True,
     stop_check: Callable[[], bool] | None = None,
 ) -> tuple[Any, str, str]:
+    if provider_id == "azure":
+        settings = default_ai_settings()
+        if not settings["api_key"]:
+            raise AIProviderError(
+                "AI API key is not configured. Set GFORM_AI_API_KEY in your Vercel environment variables."
+            )
+        raw, model_used = _call_openai_compatible(
+            settings["base_url"],
+            system_msg,
+            user_msg,
+            settings["model"],
+            settings["api_key"],
+        )
+        return raw, "azure", model_used
+
     if provider_id == "pollinations":
         raw, model_used = _call_pollinations(
             system_msg,
@@ -1747,12 +1782,12 @@ def recommended_batch_size(schema: FormSchema, config: AIConfig) -> int:
     )
     if config.provider == "pool":
         active = [p for p in config.api_pool if p.enabled]
-        if active and all(p.provider in ("groq", "gemini", "openrouter", "custom") for p in active):
+        if active and all(p.provider in ("azure", "groq", "gemini", "openrouter", "custom") for p in active):
             return requested if n_fields <= 25 else min(requested, 3)
         if active and all(p.provider == "devtoolbox" for p in active) and n_fields > 20:
             return 1
         return min(requested, 2) if n_fields > 12 else requested
-    if config.provider in ("groq", "gemini", "openrouter", "custom"):
+    if config.provider in ("azure", "groq", "gemini", "openrouter", "custom"):
         return requested if n_fields <= 25 else min(requested, 3)
     if n_fields > 20:
         return 1

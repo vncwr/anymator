@@ -10,12 +10,11 @@ const PRESETS = {
 };
 
 const state = {
-  providers: [],
-  ollamaModels: [],
+  aiModelName: "gpt-4o",
+  aiConfigured: true,
   inspectedForms: [],
   overridesByUrl: {},
   distributionsByUrl: {},
-  apiPool: [],
   accessKey: "",
   keyRecord: null,
   running: false,
@@ -54,22 +53,10 @@ const els = {
   concurrency: document.getElementById("concurrency"),
   delaySeconds: document.getElementById("delaySeconds"),
   jitterSeconds: document.getElementById("jitterSeconds"),
-  dryRunToggle: document.getElementById("dryRunToggle"),
   userInput: document.getElementById("userInput"),
   diversityMode: document.getElementById("diversityMode"),
   batchSize: document.getElementById("batchSize"),
-  aiProvider: document.getElementById("aiProvider"),
-  providerDesc: document.getElementById("providerDesc"),
-  providerExtraGroup: document.getElementById("providerExtraGroup"),
-  aiModel: document.getElementById("aiModel"),
-  ollamaModelsList: document.getElementById("ollamaModelsList"),
-  aiApiKey: document.getElementById("aiApiKey"),
-  apiKeyGroup: document.getElementById("apiKeyGroup"),
-  aiBaseUrl: document.getElementById("aiBaseUrl"),
-  baseUrlGroup: document.getElementById("baseUrlGroup"),
-  apiPoolGroup: document.getElementById("apiPoolGroup"),
-  poolRows: document.getElementById("poolRows"),
-  addPoolApiBtn: document.getElementById("addPoolApiBtn"),
+  aiStatus: document.getElementById("aiStatus"),
   hybridModeToggle: document.getElementById("hybridModeToggle"),
   identitySource: document.getElementById("identitySource"),
   allowFallbackToggle: document.getElementById("allowFallbackToggle"),
@@ -93,7 +80,6 @@ const els = {
   exportJsonBtn: document.getElementById("exportJsonBtn"),
   exportCsvBtn: document.getElementById("exportCsvBtn"),
   lockNote: document.getElementById("lockNote"),
-  dryRunHint: document.getElementById("dryRunHint"),
   miniProgress: document.getElementById("miniProgress"),
   miniProgressLabel: document.getElementById("miniProgressLabel"),
   miniProgressText: document.getElementById("miniProgressText"),
@@ -252,17 +238,6 @@ function requireUnlocked() {
   return false;
 }
 
-function updateDryRunUI() {
-  const dry = els.dryRunToggle.checked;
-  if (els.startBtn && !els.startBtn.classList.contains("is-loading")) {
-    els.startBtn.textContent = dry ? "Start dry run" : "Run automation";
-  }
-  els.startBtn?.classList.toggle("is-live", !dry);
-  if (els.dryRunHint) {
-    els.dryRunHint.textContent = dry ? "Safe mode: nothing is submitted" : "Live: responses will be submitted";
-    els.dryRunHint.classList.toggle("is-live", !dry);
-  }
-}
 
 function updateMiniProgress(completed, total, label) {
   if (!els.miniProgress) return;
@@ -424,16 +399,12 @@ async function verifyCurrentKey(silent = false) {
 
 function getAiPayload() {
   return {
-    provider: els.aiProvider.value,
-    model: els.aiModel.value.trim(),
-    api_key: els.aiApiKey.value.trim(),
-    base_url: els.aiBaseUrl.value.trim(),
+    provider: "azure",
     diversity: els.diversityMode.value,
     batch_size: Number(els.batchSize.value || 4),
     allow_heuristic_fallback: els.allowFallbackToggle.checked,
     hybrid_mode: Boolean(els.hybridModeToggle && els.hybridModeToggle.checked),
     identity_source: (els.identitySource && els.identitySource.value) || "roster",
-    api_pool: state.apiPool,
   };
 }
 
@@ -443,22 +414,16 @@ const DEFAULT_STORAGE_KEY = "gform_automator_prefs";
 function saveLocalSettings(syncDefault = true) {
   const tabPayload = {
     access_key: els.accessKeyInput.value.trim(),
-    provider: els.aiProvider.value,
-    model: els.aiModel.value,
-    base_url: els.aiBaseUrl.value,
-    api_key: els.aiApiKey.value,
     concurrency: els.concurrency.value,
     diversity: els.diversityMode.value,
     batch_size: els.batchSize.value,
     allow_fallback: els.allowFallbackToggle.checked,
     hybrid_mode: Boolean(els.hybridModeToggle && els.hybridModeToggle.checked),
     identity_source: (els.identitySource && els.identitySource.value) || "roster",
-    api_pool: state.apiPool,
     form_urls: els.formUrls.value,
     runs_per_form: els.runsPerForm.value,
     delay_seconds: els.delaySeconds.value,
     jitter_seconds: els.jitterSeconds.value,
-    dry_run: els.dryRunToggle.checked,
     user_input: els.userInput.value,
     overrides_by_url: state.overridesByUrl,
     distributions_by_url: state.distributionsByUrl,
@@ -475,17 +440,12 @@ function saveLocalSettings(syncDefault = true) {
         DEFAULT_STORAGE_KEY,
         JSON.stringify({
           access_key: tabPayload.access_key,
-          provider: tabPayload.provider,
-          model: tabPayload.model,
-          base_url: tabPayload.base_url,
-          api_key: tabPayload.api_key,
           concurrency: tabPayload.concurrency,
           diversity: tabPayload.diversity,
           batch_size: tabPayload.batch_size,
           allow_fallback: tabPayload.allow_fallback,
           hybrid_mode: tabPayload.hybrid_mode,
           identity_source: tabPayload.identity_source,
-          api_pool: tabPayload.api_pool,
         })
       );
     } catch {
@@ -512,10 +472,6 @@ function loadLocalSettings() {
       els.accessKeyInput.value = saved.access_key;
       state.accessKey = saved.access_key;
     }
-    if (saved.provider) els.aiProvider.value = saved.provider;
-    if (saved.model !== undefined) els.aiModel.value = saved.model;
-    if (saved.base_url !== undefined) els.aiBaseUrl.value = saved.base_url;
-    if (saved.api_key !== undefined) els.aiApiKey.value = saved.api_key;
     if (saved.concurrency) els.concurrency.value = saved.concurrency;
     if (saved.diversity) els.diversityMode.value = saved.diversity;
     if (saved.batch_size) els.batchSize.value = saved.batch_size;
@@ -528,15 +484,11 @@ function loadLocalSettings() {
     if (saved.identity_source && els.identitySource) {
       els.identitySource.value = saved.identity_source === "ai" ? "ai" : "roster";
     }
-    if (Array.isArray(saved.api_pool)) {
-      state.apiPool = saved.api_pool;
-    }
     if (fromTab) {
       if (saved.form_urls !== undefined) els.formUrls.value = saved.form_urls;
       if (saved.runs_per_form) els.runsPerForm.value = saved.runs_per_form;
       if (saved.delay_seconds !== undefined) els.delaySeconds.value = saved.delay_seconds;
       if (saved.jitter_seconds !== undefined) els.jitterSeconds.value = saved.jitter_seconds;
-      if (saved.dry_run !== undefined) els.dryRunToggle.checked = Boolean(saved.dry_run);
       if (saved.user_input !== undefined) els.userInput.value = saved.user_input;
       updateChecklist();
       if (saved.overrides_by_url && typeof saved.overrides_by_url === "object") {
@@ -554,191 +506,31 @@ function loadLocalSettings() {
   }
 }
 
-function defaultModelFor(providerId) {
-  const found = state.providers.find((p) => p.id === providerId);
-  return found ? found.default_model || "" : "";
-}
-
-function renderPoolRows() {
-  const poolOptions = state.providers.filter((p) => p.id !== "auto" && p.id !== "pool");
-  els.poolRows.innerHTML = "";
-  state.apiPool.forEach((entry, idx) => {
-    const row = document.createElement("div");
-    row.className = "pool-row";
-    const needsKey = !["devtoolbox", "ollama"].includes(entry.provider);
-    const needsUrl = ["ollama", "custom"].includes(entry.provider);
-    const optsHtml = poolOptions
-      .map(
-        (p) =>
-          `<option value="${esc(p.id)}" ${entry.provider === p.id ? "selected" : ""}>${esc(
-            p.name
-          )}</option>`
-      )
-      .join("");
-    row.innerHTML = `
-      <div class="pool-row-head">
-        <input type="checkbox" class="pool-enabled" ${entry.enabled !== false ? "checked" : ""} title="Enable entry">
-        <select class="pool-provider">${optsHtml}</select>
-        <button type="button" class="pool-icon-btn pool-test" title="Test this API">Test</button>
-        <button type="button" class="pool-icon-btn pool-remove" title="Remove">×</button>
-      </div>
-      <div class="pool-row-grid">
-        <input type="text" class="pool-model" value="${esc(entry.model || "")}" placeholder="${esc(
-      defaultModelFor(entry.provider) || "model"
-    )}">
-        <input type="password" class="pool-key" value="${esc(entry.api_key || "")}" placeholder="${
-      needsKey ? "API key" : "No key needed"
-    }" ${needsKey ? "" : "disabled"}>
-      </div>
-      ${
-        needsUrl
-          ? `<input type="text" class="pool-url" value="${esc(
-              entry.base_url || (entry.provider === "ollama" ? "http://localhost:11434" : "")
-            )}" placeholder="${
-              entry.provider === "ollama"
-                ? "http://localhost:11434"
-                : "https://.../openai/v1/responses or .../v1"
-            }">`
-          : ""
-      }
-    `;
-
-    row.querySelector(".pool-enabled").addEventListener("change", (e) => {
-      state.apiPool[idx].enabled = e.target.checked;
-      saveLocalSettings();
-    });
-    row.querySelector(".pool-provider").addEventListener("change", (e) => {
-      state.apiPool[idx].provider = e.target.value;
-      if (e.target.value === "ollama" && !state.apiPool[idx].base_url) {
-        state.apiPool[idx].base_url = "http://localhost:11434";
-      }
-      renderPoolRows();
-      saveLocalSettings();
-    });
-    row.querySelector(".pool-model").addEventListener("input", (e) => {
-      state.apiPool[idx].model = e.target.value.trim();
-      saveLocalSettings();
-    });
-    row.querySelector(".pool-key").addEventListener("input", (e) => {
-      state.apiPool[idx].api_key = e.target.value.trim();
-      saveLocalSettings();
-    });
-    const urlInput = row.querySelector(".pool-url");
-    if (urlInput) {
-      urlInput.addEventListener("input", (e) => {
-        state.apiPool[idx].base_url = e.target.value.trim();
-        saveLocalSettings();
-      });
-    }
-    row.querySelector(".pool-remove").addEventListener("click", () => {
-      state.apiPool.splice(idx, 1);
-      renderPoolRows();
-      saveLocalSettings();
-    });
-    row.querySelector(".pool-test").addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      btn.textContent = "...";
-      try {
-        const res = await fetch("/api/providers/test", {
-          method: "POST",
-          headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify(state.apiPool[idx]),
-        });
-        const data = await readJsonSafe(res);
-        els.aiTestResult.className = `inline-note ${data.ok ? "is-ok" : "is-err"}`;
-        els.aiTestResult.textContent = data.ok
-          ? `Connected: ${data.provider} (${data.model})`
-          : `Failed: ${data.error}`;
-        els.aiTestResult.classList.remove("hidden");
-      } catch (err) {
-        els.aiTestResult.className = "inline-note is-err";
-        els.aiTestResult.textContent = `Error: ${err}`;
-        els.aiTestResult.classList.remove("hidden");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Test";
-      }
-    });
-    els.poolRows.appendChild(row);
-  });
-}
-
-function updateProviderUI(syncDefault = true) {
-  const pid = els.aiProvider.value;
-  const info = state.providers.find((p) => p.id === pid);
-  if (info) {
-    let desc = info.description;
-    if (pid === "ollama") {
-      desc = state.ollamaModels.length
-        ? `Local models detected: ${state.ollamaModels.join(", ")}`
-        : "Ollama not detected on localhost:11434.";
-    }
-    els.providerDesc.textContent = desc;
-    els.aiModel.placeholder = info.default_model || "default";
-  }
-
-  const isPool = pid === "pool";
-  els.apiPoolGroup.classList.toggle("hidden", !isPool);
-  if (isPool && state.apiPool.length === 0) {
-    state.apiPool = [
-      { provider: "groq", model: "llama-3.1-8b-instant", api_key: "", base_url: "", enabled: true },
-      { provider: "gemini", model: "gemini-2.5-flash", api_key: "", base_url: "", enabled: true },
-      { provider: "devtoolbox", model: "llama-3.2-3b-instruct", api_key: "", base_url: "", enabled: true },
-    ];
-  }
-  if (isPool) {
-    renderPoolRows();
-  }
-
-  const showExtras = pid !== "auto" && !isPool;
-  els.providerExtraGroup.classList.toggle("hidden", !showExtras);
-
-  const showBaseUrl = !isPool && (pid === "ollama" || pid === "custom");
-  els.baseUrlGroup.classList.toggle("hidden", !showBaseUrl);
-  if (pid === "ollama") {
-    els.aiBaseUrl.placeholder = "http://localhost:11434";
-    if (!els.aiBaseUrl.value) {
-      els.aiBaseUrl.value = "http://localhost:11434";
-    }
-  } else if (pid === "custom") {
-    els.aiBaseUrl.placeholder = "https://.../openai/v1/responses or .../v1";
-    if (els.aiBaseUrl.value.trim() === "http://localhost:11434") {
-      els.aiBaseUrl.value = "";
-    }
-  }
-
-  const hideKey = isPool || pid === "devtoolbox" || pid === "ollama" || pid === "auto";
-  els.apiKeyGroup.classList.toggle("hidden", hideKey);
-  saveLocalSettings(syncDefault);
+function updateAiStatus() {
+  if (!els.aiStatus) return;
+  els.aiStatus.textContent = state.aiConfigured
+    ? `Azure OpenAI · ${state.aiModelName}`
+    : "Azure OpenAI · API key not configured (set GFORM_AI_API_KEY)";
+  els.aiStatus.classList.toggle("is-err", !state.aiConfigured);
 }
 
 async function initBackend() {
   initTheme();
   try {
-    const [provRes, healthRes] = await Promise.all([fetch("/api/providers"), fetch("/api/health")]);
-    const [data, health] = await Promise.all([readJsonSafe(provRes), readJsonSafe(healthRes)]);
-    if (!provRes.ok || !healthRes.ok || !Array.isArray(data.providers)) {
+    const healthRes = await fetch("/api/health");
+    const health = await readJsonSafe(healthRes);
+    if (!healthRes.ok || !health.ok) {
       setHealth(false, "Offline");
       return;
     }
-    state.providers = data.providers || [];
-    state.ollamaModels = data.ollama_models || [];
-
-    els.aiProvider.innerHTML = state.providers
-      .map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
-      .join("");
-
-    els.ollamaModelsList.innerHTML = state.ollamaModels
-      .map((m) => `<option value="${esc(m)}"></option>`)
-      .join("");
+    state.aiConfigured = health.ai_configured !== false;
+    if (health.ai_model) state.aiModelName = health.ai_model;
 
     loadLocalSettings();
-    updateDryRunUI();
-    updateProviderUI(false);
+    updateAiStatus();
     await verifyCurrentKey(true);
     updateDocumentTitle();
-    setHealth(true, health.vercel ? `Ready · ${health.storage}` : state.ollamaModels.length ? "Ready · Ollama" : "Ready");
+    setHealth(true, health.vercel ? `Ready · ${health.storage}` : "Ready");
   } catch {
     setHealth(false, "Offline");
   }
@@ -1404,7 +1196,7 @@ function computeClientBatchSize(schema, aiCfg) {
     }
     return nFields > 12 ? Math.min(req, 2) : req;
   }
-  if (["groq", "gemini", "openrouter", "custom"].includes(aiCfg.provider)) {
+  if (["azure", "groq", "gemini", "openrouter", "custom"].includes(aiCfg.provider)) {
     return nFields <= 25 ? req : Math.min(req, 3);
   }
   if (nFields > 20) return 1;
@@ -1454,9 +1246,6 @@ if (els.clearTabKeysBtn) {
     }
     els.accessKeyInput.value = "";
     state.accessKey = "";
-    els.aiApiKey.value = "";
-    state.apiPool = state.apiPool.map((entry) => ({ ...entry, api_key: "" }));
-    renderPoolRows();
     saveLocalSettings(false);
     updateKeyUI(null, "Tab keys cleared. Enter or generate a key for this tab only.");
     toast("Keys cleared for this tab.");
@@ -1529,34 +1318,14 @@ els.requestKeyBtn.addEventListener("click", async () => {
   }
 });
 
-els.aiProvider.addEventListener("change", () => {
-  if (els.aiProvider.value === "pool" && Number(els.concurrency.value || 1) === 1) {
-    els.concurrency.value = "3";
-  }
-  updateProviderUI();
-});
-
-els.addPoolApiBtn.addEventListener("click", () => {
-  state.apiPool.push({
-    provider: "groq",
-    model: "llama-3.1-8b-instant",
-    api_key: "",
-    base_url: "",
-    enabled: true,
-  });
-  renderPoolRows();
-  saveLocalSettings();
-});
-
-[els.aiModel, els.aiBaseUrl, els.aiApiKey, els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle, els.hybridModeToggle, els.identitySource].forEach(
+[els.concurrency, els.diversityMode, els.batchSize, els.allowFallbackToggle, els.hybridModeToggle, els.identitySource].forEach(
   (el) => el && el.addEventListener("change", () => saveLocalSettings(true))
 );
 
-[els.formUrls, els.runsPerForm, els.delaySeconds, els.jitterSeconds, els.dryRunToggle, els.userInput].forEach(
+[els.formUrls, els.runsPerForm, els.delaySeconds, els.jitterSeconds, els.userInput].forEach(
   (el) => el.addEventListener("change", () => saveLocalSettings(false))
 );
 els.formUrls.addEventListener("input", () => updateChecklist());
-els.dryRunToggle.addEventListener("change", updateDryRunUI);
 
 document.querySelectorAll(".text-chip[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -1730,51 +1499,35 @@ function buildRunSummary() {
   const delaySec = Math.max(0, Number(els.delaySeconds.value || 0));
   const jitterSec = Math.max(0, Number(els.jitterSeconds.value || 0));
   const batch = Math.max(1, Math.min(8, Number(els.batchSize.value || 4)));
-  const dryRun = els.dryRunToggle.checked;
   const total = urls.length * runsPerForm;
   const chunks = urls.length * Math.ceil(runsPerForm / batch);
-  // Rough planning estimate: ~6s per AI batch call plus inter-batch pacing for live runs.
-  const perChunkSec = 6 + (dryRun ? 0 : delaySec + jitterSec / 2);
+  // Rough planning estimate: ~6s per AI batch call plus inter-batch pacing.
+  const perChunkSec = 6 + delaySec + jitterSec / 2;
   const estSec = Math.ceil(chunks / Math.min(concurrency, chunks || 1)) * perChunkSec;
-  const providerOpt = els.aiProvider.selectedOptions?.[0];
-  const providerName = providerOpt ? providerOpt.textContent : els.aiProvider.value;
-  const model = els.aiModel.value.trim();
-  const poolCount = state.apiPool.filter((p) => p.enabled !== false).length;
-  return { urls, runsPerForm, concurrency, delaySec, jitterSec, dryRun, total, estSec, providerName, model, poolCount };
+  return { urls, runsPerForm, concurrency, delaySec, jitterSec, total, estSec };
 }
 
 function openRunConfirm() {
   const sum = buildRunSummary();
-  const ai =
-    els.aiProvider.value === "pool"
-      ? `${sum.providerName} · ${sum.poolCount} API(s)`
-      : `${sum.providerName}${sum.model ? ` · ${sum.model}` : ""}`;
+  const ai = `Azure OpenAI · ${state.aiModelName}`;
   const rows = [
-    ["Mode", sum.dryRun ? "Dry run (nothing submitted)" : "Live submissions"],
     ["Forms", String(sum.urls.length)],
     ["Runs per form", String(sum.runsPerForm)],
     ["Total responses", String(sum.total)],
     ["Workers", String(sum.concurrency)],
     ["AI", ai],
-    ["Pacing", sum.dryRun ? "Skipped in dry run" : `${sum.delaySec}s delay + up to ${sum.jitterSec}s jitter`],
+    ["Pacing", `${sum.delaySec}s delay + up to ${sum.jitterSec}s jitter`],
     ["Estimated time", `~${formatDuration(sum.estSec)}`],
   ];
   els.runConfirmSummary.innerHTML = rows
     .map(([k, v]) => `<div class="summary-row"><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`)
     .join("");
-  els.runConfirmBadge.className = `pill ${sum.dryRun ? "pill-ok" : "pill-warn"}`;
-  els.runConfirmBadge.textContent = sum.dryRun ? "Dry run" : "Live";
-  els.runConfirmTitle.textContent = sum.dryRun ? "Start dry run?" : "Start live run?";
-  els.runConfirmSub.textContent = sum.dryRun
-    ? "Responses are generated and validated, but not submitted."
-    : "Responses will be submitted to the target form(s).";
-  els.runConfirmBtn.textContent = sum.dryRun ? "Start dry run" : `Submit ${sum.total} response(s)`;
-  els.runConfirmBtn.classList.toggle("is-live", !sum.dryRun);
+  els.runConfirmBtn.textContent = `Submit ${sum.total} response(s)`;
 
   const keyRec = state.keyRecord;
   const remaining = keyRec && keyRec.max_runs > 0 ? keyRec.max_runs - Number(keyRec.runs_used || 0) : Infinity;
   const warnings = [];
-  if (!sum.dryRun && sum.total >= 100) warnings.push(`This is a large live job (${sum.total} responses).`);
+  if (sum.total >= 100) warnings.push(`This is a large live job (${sum.total} responses).`);
   if (sum.total > remaining) warnings.push(`Your key has ${remaining} run(s) left; the job may stop early.`);
   els.runConfirmWarn.textContent = warnings.join(" ");
   els.runConfirmWarn.classList.toggle("hidden", !warnings.length);
@@ -1809,7 +1562,6 @@ async function startRun() {
   const concurrency = Math.max(1, Math.min(8, Number(els.concurrency.value || 1)));
   const delaySec = Math.max(0, Number(els.delaySeconds.value || 0));
   const jitterSec = Math.max(0, Number(els.jitterSeconds.value || 0));
-  const dryRun = els.dryRunToggle.checked;
   const aiPayload = getAiPayload();
   const totalTarget = urls.length * runsPerForm;
   saveLocalSettings(false);
@@ -1819,7 +1571,7 @@ async function startRun() {
   state.runRecords = [];
   els.liveLog.innerHTML = "";
   els.runRecords.innerHTML = "";
-  els.jobStatus.textContent = dryRun ? "Dry run" : "Running";
+  els.jobStatus.textContent = "Running";
   els.jobProgressText.textContent = `0 / ${totalTarget}`;
   els.jobSuccessCount.textContent = "0";
   els.jobFailCount.textContent = "0";
@@ -1827,7 +1579,7 @@ async function startRun() {
   els.exportJsonBtn.disabled = true;
   els.exportCsvBtn.disabled = true;
   setRunningState(true);
-  updateMiniProgress(0, totalTarget, dryRun ? "Dry run" : "Submitting");
+  updateMiniProgress(0, totalTarget, "Submitting");
   switchTab("runner", true);
 
   let completed = 0;
@@ -1986,7 +1738,7 @@ async function startRun() {
                   schema: task.schema,
                   count: task.count,
                   start_run_index: task.startRunIndex,
-                  dry_run: dryRun,
+                  dry_run: false,
                   user_input: els.userInput.value,
                   overrides: task.overrides,
                   overrides_list: task.overridesList || undefined,
@@ -2093,7 +1845,7 @@ async function startRun() {
           }
           if (aborted) break;
 
-          if (!dryRun && !state.stopRequested && (delaySec > 0 || jitterSec > 0)) {
+          if (!state.stopRequested && (delaySec > 0 || jitterSec > 0)) {
             const waitMs = Math.round((delaySec + Math.random() * jitterSec) * 1000);
             if (waitMs > 0) await sleepAbortable(waitMs, ctrl.signal);
           }
@@ -2173,6 +1925,5 @@ els.exportCsvBtn.addEventListener("click", () => {
   downloadBlob(`gform-results-${Date.now()}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
 });
 
-updateDryRunUI();
 applyLockState();
 initBackend();

@@ -35,6 +35,9 @@ Set these Environment Variables in Vercel (**Project Settings -> Environment Var
 - `GFORM_ADMIN_SECRET` *(recommended)* — random 64-char hex secret used to sign admin session cookies
 - `TURSO_DATABASE_URL` *(recommended for persistent keys/logs)* — e.g. `libsql://your-db-org.turso.io`
 - `TURSO_AUTH_TOKEN` *(required when using Turso)* — Turso read/write auth token
+- `GFORM_AI_API_KEY` *(required)* — API key for the default Azure OpenAI endpoint used for all AI generation
+- `GFORM_AI_MODEL` *(optional)* — deployment/model name, defaults to `gpt-4o`
+- `GFORM_AI_BASE_URL` *(optional)* — override the default endpoint `https://ttsfacelessyt-resource.services.ai.azure.com/openai/v1/responses`
 
 > Without `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`, Vercel falls back to ephemeral `/tmp/gform_automator.db`, which resets across cold starts (`ephemeral_warning` is shown in `/admin`).
 

@@ -137,6 +137,16 @@ label {
   color: var(--text);
 }
 
+.label-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.micro-note.is-err {
+  color: var(--err);
+}
+
 input[type="text"],
 input[type="number"],
 input[type="password"],
