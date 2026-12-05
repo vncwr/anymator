@@ -6,6 +6,8 @@ const adminState = {
   logLimit: 40,
   keys: [],
   logs: [],
+  presence: null,
+  liveFilter: "online",
   alertKeyIds: new Set(),
   storage: "",
   lastLoadedAt: 0,
@@ -42,6 +44,17 @@ const aels = {
   logsCount: $("logsCount"),
   panelKeys: $("admPanelKeys"),
   panelLogs: $("admPanelLogs"),
+  panelLive: $("admPanelLive"),
+  statOnline: $("statOnline"),
+  liveCount: $("liveCount"),
+  liveOnline: $("liveOnline"),
+  liveOnlineSub: $("liveOnlineSub"),
+  liveRunning: $("liveRunning"),
+  liveToday: $("liveToday"),
+  liveChart: $("liveChart"),
+  liveChartPeak: $("liveChartPeak"),
+  liveFilters: $("liveFilters"),
+  liveList: $("liveList"),
   keySearch: $("keySearch"),
   statusFilters: $("statusFilters"),
   keysList: $("keysList"),
@@ -254,6 +267,7 @@ async function loadOverview() {
 
     adminState.keys = data.keys || [];
     adminState.logs = data.logs || [];
+    adminState.presence = data.presence && !data.presence.error ? data.presence : null;
     adminState.storage = data.storage || "";
     adminState.lastLoadedAt = Date.now();
     if (!adminState.filterKeyId) {
@@ -266,6 +280,7 @@ async function loadOverview() {
     renderMeta();
     renderKeys();
     renderLogs();
+    renderLive();
     if (aels.keySheet.open) renderKeySheet();
   } catch (err) {
     toast(`Network error: ${err}`, "error");
@@ -711,6 +726,127 @@ aels.clearLogFilterBtn.addEventListener("click", () => {
   loadOverview();
 });
 
+// ---------- Live users ----------
+
+function deviceLabel(ua) {
+  const s = String(ua || "");
+  if (!s) return "Unknown device";
+  const browser = /Edg\//.test(s)
+    ? "Edge"
+    : /OPR\/|Opera/.test(s)
+      ? "Opera"
+      : /SamsungBrowser/.test(s)
+        ? "Samsung Internet"
+        : /Firefox\//.test(s)
+          ? "Firefox"
+          : /Chrome\//.test(s)
+            ? "Chrome"
+            : /Safari\//.test(s)
+              ? "Safari"
+              : "Browser";
+  const os = /iPhone|iPad|iPod/.test(s)
+    ? "iOS"
+    : /Android/.test(s)
+      ? "Android"
+      : /Windows/.test(s)
+        ? "Windows"
+        : /Mac OS X|Macintosh/.test(s)
+          ? "macOS"
+          : /Linux/.test(s)
+            ? "Linux"
+            : "";
+  return os ? `${browser} · ${os}` : browser;
+}
+
+const LIVE_STATE = {
+  running: { pill: "pill-accent", text: "Running" },
+  online: { pill: "pill-ok", text: "Online" },
+  away: { pill: "", text: "Away" },
+};
+
+function renderLive() {
+  const p = adminState.presence;
+  const online = p ? Number(p.online || 0) : 0;
+  aels.statOnline.textContent = String(online);
+  aels.statOnline.parentElement.classList.toggle("is-attention", online > 0);
+  aels.liveCount.textContent = String(online);
+  aels.liveCount.classList.toggle("is-on", online > 0);
+  if (!p) {
+    aels.liveOnline.textContent = "-";
+    aels.liveRunning.textContent = "-";
+    aels.liveToday.textContent = "-";
+    aels.liveChart.innerHTML = "";
+    aels.liveList.innerHTML = '<div class="adm-empty">Live data is unavailable right now.</div>';
+    return;
+  }
+  aels.liveOnline.textContent = String(online);
+  aels.liveOnlineSub.textContent = `${p.online_keys || 0} with a key`;
+  aels.liveRunning.textContent = String(p.running || 0);
+  aels.liveToday.textContent = String(p.today || 0);
+
+  const hourly = Array.isArray(p.hourly) ? p.hourly : [];
+  const peak = Math.max(0, ...hourly.map((h) => Number(h.count || 0)));
+  aels.liveChartPeak.textContent = peak ? `Peak ${peak}` : "No visits yet";
+  aels.liveChart.innerHTML = hourly
+    .map((h, i) => {
+      const n = Number(h.count || 0);
+      const pct = peak ? Math.max(n ? 6 : 0, Math.round((n / peak) * 100)) : 0;
+      const label = new Date(h.hour * 1000).toLocaleTimeString([], { hour: "numeric" });
+      const isNow = i === hourly.length - 1;
+      return `<span class="live-bar ${isNow ? "is-now" : ""}" title="${esc(label)}: ${n} user${n === 1 ? "" : "s"}"><i style="height:${pct}%"></i></span>`;
+    })
+    .join("");
+
+  const sessions = (p.sessions || []).filter((x) => adminState.liveFilter === "all" || x.state !== "away");
+  if (!sessions.length) {
+    aels.liveList.innerHTML = `<div class="adm-empty">${
+      adminState.liveFilter === "all" ? "No visitors in the last 24 hours." : "Nobody is online right now."
+    }</div>`;
+    return;
+  }
+  const order = { running: 0, online: 1, away: 2 };
+  aels.liveList.innerHTML = sessions
+    .slice()
+    .sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9) || b.last_seen - a.last_seen)
+    .map((x) => {
+      const st = LIVE_STATE[x.state] || LIVE_STATE.away;
+      const name = x.label || (x.key_prefix ? "(unnamed)" : "Guest");
+      const keyBit = x.key_prefix ? `<span class="mono">${esc(x.key_prefix)}</span> · ` : "";
+      return `
+        <article class="live-item is-${esc(x.state)}" ${x.key_id ? `data-key="${esc(x.key_id)}"` : ""}>
+          <span class="adm-avatar ${x.key_prefix ? "" : "is-guest"}" aria-hidden="true">${esc(initial(name))}<i class="live-presence"></i></span>
+          <span class="live-main">
+            <strong>${esc(name)}</strong>
+            <span class="live-sub">${keyBit}${esc(deviceLabel(x.user_agent))} · <span class="mono">${esc(x.client_ip || "-")}</span></span>
+          </span>
+          <span class="live-side">
+            <span class="pill ${st.pill}">${st.text}</span>
+            <span class="live-seen" title="${esc(fmtTime(x.last_seen))}">${esc(relTime(x.last_seen))}</span>
+          </span>
+        </article>`;
+    })
+    .join("");
+}
+
+aels.liveFilters.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-live]");
+  if (!btn) return;
+  adminState.liveFilter = btn.dataset.live;
+  aels.liveFilters.querySelectorAll("[data-live]").forEach((b) => {
+    const on = b === btn;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  renderLive();
+});
+
+aels.liveList.addEventListener("click", (e) => {
+  const item = e.target.closest(".live-item[data-key]");
+  if (item && adminState.keys.some((k) => k.key_id === item.dataset.key)) openKeySheet(item.dataset.key);
+});
+
+aels.statOnline.parentElement.addEventListener("click", () => switchView("live"));
+
 // ---------- Views & stats ----------
 
 function switchView(view) {
@@ -722,6 +858,7 @@ function switchView(view) {
   });
   aels.panelKeys.classList.toggle("hidden", view !== "keys");
   aels.panelLogs.classList.toggle("hidden", view !== "logs");
+  aels.panelLive.classList.toggle("hidden", view !== "live");
 }
 
 document.querySelector(".adm-tabs").addEventListener("click", (e) => {

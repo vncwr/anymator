@@ -425,6 +425,110 @@ class AuthManager:
             ),
         )
 
+    # ---------- Presence (live user monitoring) ----------
+
+    PRESENCE_ONLINE_WINDOW = 90.0
+
+    def touch_presence(
+        self,
+        visitor_id: str,
+        rec: KeyRecord | None,
+        client_ip: str,
+        user_agent: str,
+        state: str,
+    ) -> None:
+        """Record a heartbeat from an open app tab/browser."""
+        self.store.ensure_schema()
+        now = time.time()
+        hour = int(now // 3600)
+        stmts: list[tuple[str, tuple[Any, ...]]] = [
+            (
+                """
+                INSERT INTO presence (
+                    visitor_id, key_id, key_prefix, label, client_ip, user_agent, state, first_seen, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(visitor_id) DO UPDATE SET
+                    key_id = excluded.key_id,
+                    key_prefix = excluded.key_prefix,
+                    label = excluded.label,
+                    client_ip = excluded.client_ip,
+                    user_agent = excluded.user_agent,
+                    state = excluded.state,
+                    last_seen = excluded.last_seen
+                """,
+                (
+                    visitor_id,
+                    rec.key_id if rec else "",
+                    rec.key_prefix if rec else "",
+                    rec.label if rec else "",
+                    client_ip,
+                    user_agent,
+                    state,
+                    now,
+                    now,
+                ),
+            ),
+            (
+                "INSERT OR IGNORE INTO presence_hourly (hour_bucket, visitor_id) VALUES (?, ?)",
+                (hour, visitor_id),
+            ),
+        ]
+        # Occasionally prune data older than 7 days to keep the tables small.
+        if secrets.randbelow(50) == 0:
+            stmts.append(("DELETE FROM presence WHERE last_seen < ?", (now - 7 * 86400,)))
+            stmts.append(("DELETE FROM presence_hourly WHERE hour_bucket < ?", (hour - 7 * 24,)))
+        self.store.execute_many(stmts)
+
+    def presence_overview(self) -> dict[str, Any]:
+        """Live/online counts, 24h hourly unique visitors, and recent sessions."""
+        self.store.ensure_schema()
+        now = time.time()
+        hour = int(now // 3600)
+        rows = self.store.query(
+            "SELECT * FROM presence WHERE last_seen >= ? ORDER BY last_seen DESC LIMIT 200",
+            (now - 86400,),
+        )
+        hourly_rows = self.store.query(
+            "SELECT hour_bucket, COUNT(*) AS n FROM presence_hourly WHERE hour_bucket > ? GROUP BY hour_bucket",
+            (hour - 24,),
+        )
+        by_hour = {int(r["hour_bucket"]): int(r["n"]) for r in hourly_rows}
+        sessions: list[dict[str, Any]] = []
+        online = running = 0
+        online_keys: set[str] = set()
+        for r in rows:
+            last_seen = float(r.get("last_seen") or 0)
+            is_online = now - last_seen <= self.PRESENCE_ONLINE_WINDOW
+            is_running = is_online and r.get("state") == "running"
+            if is_online:
+                online += 1
+                if r.get("key_id"):
+                    online_keys.add(str(r["key_id"]))
+            if is_running:
+                running += 1
+            sessions.append(
+                {
+                    "visitor_id": r.get("visitor_id"),
+                    "key_id": r.get("key_id") or "",
+                    "key_prefix": r.get("key_prefix") or "",
+                    "label": r.get("label") or "",
+                    "client_ip": r.get("client_ip") or "",
+                    "user_agent": r.get("user_agent") or "",
+                    "state": "running" if is_running else ("online" if is_online else "away"),
+                    "first_seen": float(r.get("first_seen") or 0),
+                    "last_seen": last_seen,
+                }
+            )
+        return {
+            "online": online,
+            "running": running,
+            "online_keys": len(online_keys),
+            "today": len(rows),
+            "hourly": [{"hour": (h) * 3600, "count": by_hour.get(h, 0)} for h in range(hour - 23, hour + 1)],
+            "sessions": sessions,
+            "window_seconds": int(self.PRESENCE_ONLINE_WINDOW),
+        }
+
     def list_keys(self) -> list[KeyRecord]:
         self.store.ensure_schema()
         rows = self.store.query("SELECT * FROM access_keys ORDER BY created_at DESC")

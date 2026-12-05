@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -231,6 +232,28 @@ def api_key_status() -> tuple[Response, int] | Response:
             "client_ip": extract_client_ip(request),
         }
     )
+
+
+_VISITOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+@app.post("/api/presence")
+def api_presence() -> tuple[Response, int] | Response:
+    """Heartbeat from an open app page, used for the admin live-user monitor."""
+    body = request.get_json(silent=True) or {}
+    visitor_id = str(body.get("visitor_id") or "").strip()
+    if not _VISITOR_ID_RE.match(visitor_id):
+        return jsonify({"ok": False, "error": "Invalid visitor id."}), 400
+    state = "running" if str(body.get("state") or "") == "running" else "idle"
+    raw_key = extract_access_key_from_request(request)
+    rec = auth_manager.get_key_by_raw(raw_key) if raw_key else None
+    try:
+        auth_manager.touch_presence(
+            visitor_id, rec, extract_client_ip(request), extract_user_agent(request), state
+        )
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Storage error: {exc}"}), 500
+    return jsonify({"ok": True})
 
 
 # ---------- Protected Operational Endpoints ----------
@@ -860,6 +883,10 @@ def api_admin_overview() -> tuple[Response, int] | Response:
         "total_runs_used": sum(int(k["runs_used"]) for k in keys),
         "ip_violations": sum(1 for lg in logs if lg.get("status") == "blocked_ip_mismatch"),
     }
+    try:
+        presence = auth_manager.presence_overview()
+    except Exception as exc:
+        presence = {"error": str(exc)}
     return jsonify(
         {
             "ok": True,
@@ -868,6 +895,7 @@ def api_admin_overview() -> tuple[Response, int] | Response:
             "stats": stats,
             "keys": keys,
             "logs": logs,
+            "presence": presence,
         }
     )
 

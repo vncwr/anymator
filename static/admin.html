@@ -68,6 +68,7 @@
         </div>
 
         <p class="adm-summary" aria-live="polite">
+          <span class="adm-sum tone-live"><span class="live-dot" aria-hidden="true"></span><b id="statOnline">0</b> online</span>
           <span class="adm-sum tone-warn"><b id="statPending">0</b> pending</span>
           <span class="adm-sum"><b id="statActive">0</b> active</span>
           <span class="adm-sum"><b id="statRevoked">0</b> revoked</span>
@@ -81,6 +82,9 @@
           </button>
           <button type="button" class="adm-tab" role="tab" id="admTabLogs" aria-controls="admPanelLogs" aria-selected="false" tabindex="-1" data-view="logs">
             Activity <span id="logsCount" class="adm-count">0</span>
+          </button>
+          <button type="button" class="adm-tab" role="tab" id="admTabLive" aria-controls="admPanelLive" aria-selected="false" tabindex="-1" data-view="live">
+            Live <span id="liveCount" class="adm-count adm-count-live">0</span>
           </button>
         </div>
 
@@ -116,6 +120,42 @@
             </div>
           </div>
           <div id="logsList" class="adm-list"></div>
+        </section>
+
+        <section id="admPanelLive" class="adm-panel hidden" role="tabpanel" aria-labelledby="admTabLive">
+          <div class="live-stats">
+            <div class="live-stat is-primary">
+              <span class="live-stat-k"><span class="live-dot" aria-hidden="true"></span>Online now</span>
+              <b id="liveOnline">0</b>
+              <span id="liveOnlineSub" class="live-stat-sub">0 with a key</span>
+            </div>
+            <div class="live-stat">
+              <span class="live-stat-k">Running jobs</span>
+              <b id="liveRunning">0</b>
+            </div>
+            <div class="live-stat">
+              <span class="live-stat-k">Last 24h</span>
+              <b id="liveToday">0</b>
+            </div>
+          </div>
+
+          <div class="live-chart-card">
+            <div class="live-chart-head">
+              <span class="section-label">Active users per hour</span>
+              <span id="liveChartPeak" class="muted-note"></span>
+            </div>
+            <div id="liveChart" class="live-chart" role="img" aria-label="Active users per hour, last 24 hours"></div>
+            <div class="live-chart-axis" aria-hidden="true"><span>24h ago</span><span>12h</span><span>Now</span></div>
+          </div>
+
+          <div class="adm-toolbar">
+            <div class="segmented adm-filter" id="liveFilters" role="group" aria-label="Filter sessions">
+              <button type="button" class="text-chip active" data-live="online" aria-pressed="true">Online</button>
+              <button type="button" class="text-chip" data-live="all" aria-pressed="false">Last 24h</button>
+            </div>
+          </div>
+          <div id="liveList" class="adm-list"></div>
+          <p class="micro-note live-note">A visitor counts as online if their app page checked in within the last 90 seconds.</p>
         </section>
 
         <div class="adm-foot">

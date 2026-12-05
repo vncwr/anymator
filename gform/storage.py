@@ -216,6 +216,36 @@ class SQLStore:
                 "CREATE INDEX IF NOT EXISTS idx_usage_key ON usage_logs(key_id, created_at DESC)",
                 (),
             ),
+            (
+                """
+                CREATE TABLE IF NOT EXISTS presence (
+                    visitor_id TEXT PRIMARY KEY,
+                    key_id TEXT NOT NULL DEFAULT '',
+                    key_prefix TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    client_ip TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'idle',
+                    first_seen REAL NOT NULL,
+                    last_seen REAL NOT NULL
+                )
+                """,
+                (),
+            ),
+            (
+                "CREATE INDEX IF NOT EXISTS idx_presence_seen ON presence(last_seen DESC)",
+                (),
+            ),
+            (
+                """
+                CREATE TABLE IF NOT EXISTS presence_hourly (
+                    hour_bucket INTEGER NOT NULL,
+                    visitor_id TEXT NOT NULL,
+                    PRIMARY KEY (hour_bucket, visitor_id)
+                )
+                """,
+                (),
+            ),
         ]
         self.execute_many(stmts)
         with self._lock:
