@@ -1872,6 +1872,7 @@ class TestAuthAdminAndVercel(unittest.TestCase):
                     auth_manager=auth,
                     sql_store=store,
                     project_root=ROOT,
+                    job_manager=web_app.job_manager,
                     scope="all",
                 )
             self.assertTrue(res["ok"])

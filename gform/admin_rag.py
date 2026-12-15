@@ -84,7 +84,8 @@ def _build_telemetry_and_rollup_chunks(
 
     ip_alerts = auth_manager.count_ip_violations()
     ai_cfg = default_ai_settings()
-    active_jobs = job_manager.list_jobs() if job_manager is not None else []
+    list_jobs_fn = getattr(job_manager, "list_jobs", None)
+    active_jobs = list_jobs_fn() if callable(list_jobs_fn) else []
 
     total_runs_used = sum(int(k.runs_used) for k in keys)
     total_cap = sum(int(k.max_runs) for k in keys if k.max_runs > 0)
@@ -120,6 +121,7 @@ def _build_telemetry_and_rollup_chunks(
     ip_fail_counts: Counter[str] = Counter()
     url_counts: Counter[str] = Counter()
     url_fail_counts: Counter[str] = Counter()
+    batch_groups: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     total_ok_runs = 0
     total_fail_runs = 0
 
@@ -127,10 +129,39 @@ def _build_telemetry_and_rollup_chunks(
         act = str(lg.get("action") or "unknown")
         st = str(lg.get("status") or "unknown")
         action_status_counts[(act, st)] += 1
+        req_r = int(lg.get("requested_runs") or 0)
         succ = int(lg.get("succeeded_runs") or 0)
         fail = int(lg.get("failed_runs") or 0)
         total_ok_runs += succ
         total_fail_runs += fail
+
+        if any(tok in act.lower() for tok in ("run", "chunk", "job", "preview", "inspect")):
+            gkey = (
+                str(lg.get("key_prefix") or "-"),
+                str(lg.get("label") or "-"),
+                act,
+                st,
+                str(lg.get("target_url") or "-"),
+            )
+            ts_val = float(lg.get("created_at") or 0)
+            grp = batch_groups.get(gkey)
+            if grp is None:
+                batch_groups[gkey] = {
+                    "events": 1,
+                    "req": req_r,
+                    "succ": succ,
+                    "fail": fail,
+                    "first_ts": ts_val,
+                    "last_ts": ts_val,
+                    "sample_detail": str(lg.get("detail") or "")[:120],
+                }
+            else:
+                grp["events"] += 1
+                grp["req"] += req_r
+                grp["succ"] += succ
+                grp["fail"] += fail
+                grp["first_ts"] = min(grp["first_ts"], ts_val) if grp["first_ts"] else ts_val
+                grp["last_ts"] = max(grp["last_ts"], ts_val)
 
         cip = str(lg.get("client_ip") or "")
         if cip:
@@ -154,6 +185,15 @@ def _build_telemetry_and_rollup_chunks(
     ]
     for (act, st), cnt in action_status_counts.most_common(18):
         rollup_lines.append(f"  - {act} / {st}: {cnt} event(s)")
+
+    if batch_groups:
+        rollup_lines.append("Grouped recent batches by key + action + target URL:")
+        sorted_groups = sorted(batch_groups.items(), key=lambda kv: kv[1]["last_ts"], reverse=True)[:16]
+        for (kp, lbl, act, st, turl), g in sorted_groups:
+            rollup_lines.append(
+                f"  - {lbl} ({kp}) | {act} [{st}] | chunks={g['events']} req={g['req']} succ={g['succ']} fail={g['fail']} | "
+                f"last={_fmt_ts(g['last_ts'])} | url={turl} | detail={g['sample_detail'] or '-'}"
+            )
 
     if error_sigs:
         rollup_lines.append("Top non-ok / error signatures:")

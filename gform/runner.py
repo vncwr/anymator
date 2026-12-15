@@ -155,6 +155,23 @@ class JobManager:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            jobs = list(self._jobs.values())
+        return [
+            {
+                "job_id": j.job_id,
+                "status": j.status,
+                "completed_runs": j.completed_count,
+                "total_target_runs": j.total_target,
+                "success_count": j.success_count,
+                "failed_count": j.failed_count,
+                "blocked_count": j.blocked_count,
+                "dry_run": j.dry_run,
+            }
+            for j in jobs
+        ]
+
     def start_job(
         self,
         urls: list[str],
