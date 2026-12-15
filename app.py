@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from flask import Flask, Response, jsonify, make_response, request, send_from_directory, stream_with_context
 from werkzeug.exceptions import HTTPException
 
+from gform.admin_rag import answer_admin_rag
 from gform.ai_engine import (
     PROVIDER_CATALOG,
     AIConfig,
@@ -1087,6 +1088,41 @@ def api_admin_delete_key(key_id: str) -> tuple[Response, int] | Response:
     if not deleted:
         return jsonify({"ok": False, "error": "Key not found."}), 404
     return jsonify({"ok": True})
+
+
+@app.post("/api/admin/assistant")
+def api_admin_assistant() -> tuple[Response, int] | Response:
+    guard = _require_admin()
+    if guard:
+        return guard
+    body = request.get_json(silent=True) or {}
+    question = str(body.get("question") or "").strip()
+    scope = str(body.get("scope") or "all").strip().lower()
+    if scope not in ("all", "keys", "audit", "live", "code"):
+        scope = "all"
+    raw_history = body.get("history")
+    history = (
+        [m for m in raw_history[-8:] if isinstance(m, dict)]
+        if isinstance(raw_history, list)
+        else []
+    )
+    if not question:
+        return jsonify({"ok": False, "error": "Enter a question for the RAG assistant."}), 400
+    try:
+        result = answer_admin_rag(
+            question=question,
+            auth_manager=auth_manager,
+            sql_store=sql_store,
+            project_root=BASE_DIR,
+            job_manager=job_manager,
+            history=history,
+            scope=scope,
+        )
+        return jsonify(result)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Assistant error: {exc}"}), 500
 
 
 if __name__ == "__main__":

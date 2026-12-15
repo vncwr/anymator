@@ -15,6 +15,9 @@ const adminState = {
   deleteArmedUntil: 0,
   refreshTimer: null,
   loading: false,
+  ragScope: "all",
+  ragHistory: [],
+  ragBusy: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -45,6 +48,14 @@ const aels = {
   panelKeys: $("admPanelKeys"),
   panelLogs: $("admPanelLogs"),
   panelLive: $("admPanelLive"),
+  panelAssistant: $("admPanelAssistant"),
+  assistantScopes: $("assistantScopes"),
+  assistantCorpusMeta: $("assistantCorpusMeta"),
+  assistantClearBtn: $("assistantClearBtn"),
+  assistantMessages: $("assistantMessages"),
+  assistantForm: $("assistantForm"),
+  assistantInput: $("assistantInput"),
+  assistantSendBtn: $("assistantSendBtn"),
   statOnline: $("statOnline"),
   liveCount: $("liveCount"),
   liveOnline: $("liveOnline"),
@@ -277,6 +288,10 @@ async function loadOverview() {
     }
     aels.keysCount.textContent = String(adminState.keys.length);
     aels.logsCount.textContent = String(adminState.logs.length);
+    if (aels.assistantCorpusMeta) {
+      const onCnt = adminState.presence ? Number(adminState.presence.online || 0) : 0;
+      aels.assistantCorpusMeta.textContent = `${adminState.keys.length} keys · ${adminState.logs.length} logs · ${onCnt} online · ${adminState.storage || "-"}`;
+    }
     renderMeta();
     renderKeys();
     renderLogs();
@@ -867,7 +882,169 @@ function switchView(view) {
   aels.panelKeys.classList.toggle("hidden", view !== "keys");
   aels.panelLogs.classList.toggle("hidden", view !== "logs");
   aels.panelLive.classList.toggle("hidden", view !== "live");
+  if (aels.panelAssistant) aels.panelAssistant.classList.toggle("hidden", view !== "assistant");
 }
+
+// ---------- Technical RAG Assistant ----------
+
+function formatRagMarkdown(raw) {
+  const escaped = esc(raw || "");
+  const blocks = [];
+  let text = escaped.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_m, _lang, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre class="rag-code"><code>${code.trimEnd()}</code></pre>`);
+    return `__RAG_CODE_${idx}__`;
+  });
+  text = text
+    .replace(/`([^`\n]+)`/g, '<code class="rag-inline-code">$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(?:^|\n)[-*]\s+([^\n]+)/g, '<div class="rag-bullet">• $1</div>')
+    .replace(/\n/g, "<br>");
+  blocks.forEach((html, idx) => {
+    text = text.replace(`__RAG_CODE_${idx}__`, html);
+  });
+  return text;
+}
+
+function appendRagMessage(role, content, meta = null) {
+  if (!aels.assistantMessages) return;
+  const wrap = document.createElement("div");
+  wrap.className = `rag-msg ${role === "user" ? "is-user" : "is-assistant"}`;
+  const badge =
+    meta && meta.provider
+      ? `<span class="pill">${esc(meta.provider)}${meta.model ? ` / ${esc(meta.model)}` : ""}</span>`
+      : "";
+  const sources = Array.isArray(meta?.sources) ? meta.sources : [];
+  const sourcesHtml = sources.length
+    ? `<details class="rag-sources">
+        <summary>Retrieved sources (${sources.length})</summary>
+        <div class="rag-source-list">
+          ${sources
+            .map(
+              (s) => `
+              <div class="rag-source-item">
+                <div class="rag-source-top">
+                  <span class="pill">${esc(s.kind)}</span>
+                  <strong>${esc(s.title)}</strong>
+                  <span class="mono muted-note">score ${esc(s.score)}</span>
+                </div>
+                <div class="mono rag-source-preview">${esc(s.preview)}</div>
+              </div>`
+            )
+            .join("")}
+        </div>
+      </details>`
+    : "";
+
+  wrap.innerHTML = `
+    <div class="rag-msg-head">
+      <span class="rag-role">${role === "user" ? "You" : "Admin RAG"}</span>
+      ${badge}
+    </div>
+    <div class="rag-msg-body">${formatRagMarkdown(content)}</div>
+    ${sourcesHtml}
+  `;
+  aels.assistantMessages.appendChild(wrap);
+  aels.assistantMessages.scrollTop = aels.assistantMessages.scrollHeight;
+}
+
+async function submitRagQuestion(rawQuestion) {
+  const q = String(rawQuestion || "").trim();
+  if (!q || adminState.ragBusy) return;
+  adminState.ragBusy = true;
+  if (aels.assistantInput) aels.assistantInput.value = "";
+  appendRagMessage("user", q);
+  setBusy(aels.assistantSendBtn, true, "Thinking");
+
+  const pendingEl = document.createElement("div");
+  pendingEl.className = "rag-msg is-assistant is-thinking";
+  pendingEl.innerHTML = '<div class="rag-msg-body muted-note">Retrieving live telemetry, audit logs, keys &amp; source context...</div>';
+  aels.assistantMessages?.appendChild(pendingEl);
+  if (aels.assistantMessages) aels.assistantMessages.scrollTop = aels.assistantMessages.scrollHeight;
+
+  try {
+    const res = await fetch("/api/admin/assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question: q,
+        scope: adminState.ragScope,
+        history: adminState.ragHistory.slice(-8),
+      }),
+    });
+    pendingEl.remove();
+    if (res.status === 401) {
+      showLoggedOut();
+      return;
+    }
+    const data = await readJsonSafe(res);
+    if (!res.ok || !data.ok) {
+      appendRagMessage("assistant", `Error: ${data.error || "Assistant request failed."}`);
+      return;
+    }
+    adminState.ragHistory.push({ role: "user", content: q });
+    adminState.ragHistory.push({ role: "assistant", content: data.answer });
+    if (adminState.ragHistory.length > 16) {
+      adminState.ragHistory = adminState.ragHistory.slice(-16);
+    }
+    if (data.snapshot && aels.assistantCorpusMeta) {
+      const s = data.snapshot;
+      aels.assistantCorpusMeta.textContent = `${s.keys} keys · ${s.audit_logs} logs · ${s.online} online · ${s.storage}`;
+    }
+    appendRagMessage("assistant", data.answer, {
+      provider: data.provider,
+      model: data.model,
+      sources: data.sources,
+    });
+  } catch (err) {
+    pendingEl.remove();
+    appendRagMessage("assistant", `Network error: ${err}`);
+  } finally {
+    adminState.ragBusy = false;
+    setBusy(aels.assistantSendBtn, false);
+    aels.assistantInput?.focus();
+  }
+}
+
+aels.assistantScopes?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-scope]");
+  if (!btn) return;
+  adminState.ragScope = btn.dataset.scope || "all";
+  aels.assistantScopes.querySelectorAll("[data-scope]").forEach((b) => {
+    const on = b === btn;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+});
+
+document.querySelectorAll("[data-rag-prompt]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    submitRagQuestion(btn.dataset.ragPrompt);
+  });
+});
+
+aels.assistantClearBtn?.addEventListener("click", () => {
+  adminState.ragHistory = [];
+  if (aels.assistantMessages) {
+    aels.assistantMessages.innerHTML = `
+      <div class="rag-msg is-assistant">
+        <div class="rag-msg-head"><span class="rag-role">Admin RAG</span></div>
+        <div class="rag-msg-body">Chat cleared. Ask anything about access keys, audit errors, IP alerts, live users, or the codebase.</div>
+      </div>`;
+  }
+});
+
+aels.assistantForm?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  submitRagQuestion(aels.assistantInput?.value);
+});
+
+aels.assistantInput?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    submitRagQuestion(aels.assistantInput.value);
+  }
+});
 
 document.querySelector(".adm-tabs").addEventListener("click", (e) => {
   const tab = e.target.closest(".adm-tab");

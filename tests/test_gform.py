@@ -1835,6 +1835,69 @@ class TestAuthAdminAndVercel(unittest.TestCase):
             self.assertEqual(p2["running"], 0)
             self.assertEqual(p2["today"], 1)
 
+    def test_admin_rag_assistant_auth_retrieval_and_fallback(self):
+        from gform.admin_rag import answer_admin_rag
+
+        client = web_app.app.test_client()
+        unauth = client.post("/api/admin/assistant", json={"question": "Show IP alerts"})
+        self.assertEqual(unauth.status_code, 401)
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ,
+            {
+                "GFORM_DB_PATH": str(Path(tmpdir) / "rag_test.db"),
+                "TURSO_DATABASE_URL": "",
+                "TURSO_AUTH_TOKEN": "",
+                "GFORM_AI_API_KEY": "sk-dummy-test-key",
+            },
+        ):
+            store = SQLStore()
+            auth = AuthManager(store)
+            raw_key, rec = auth.request_new_key("RAG Probe User", "203.0.113.10", "Chrome")
+            auth.update_key(rec.key_id, status="active", max_ips=1, max_runs=500)
+            auth.authorize_request(raw_key, "203.0.113.10", "Chrome", "inspect")
+            with self.assertRaises(web_app.AuthError):
+                auth.authorize_request(raw_key, "198.51.100.77", "Safari", "run_chunk", requested_runs=2)
+            auth.touch_presence("vis_rag_123456", rec, "203.0.113.10", "Chrome", "running")
+
+            captured_prompts: list[str] = []
+
+            def _fake_invoke(provider_id, system_msg, user_msg, config, wait_for_cooldown=True, stop_check=None):
+                captured_prompts.append(user_msg)
+                return f"Key {rec.key_prefix} blocked IP 198.51.100.77", "azure", "gpt-4o"
+
+            with patch("gform.admin_rag._invoke_single_provider", side_effect=_fake_invoke):
+                res = answer_admin_rag(
+                    question="Which key had an IP mismatch alert from 198.51.100.77 and is anyone online?",
+                    auth_manager=auth,
+                    sql_store=store,
+                    project_root=ROOT,
+                    scope="all",
+                )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["is_ai"])
+            self.assertEqual(res["provider"], "azure")
+            self.assertEqual(res["snapshot"]["keys"], 1)
+            self.assertEqual(res["snapshot"]["ip_alerts"], 1)
+            self.assertEqual(res["snapshot"]["online"], 1)
+            self.assertIn("198.51.100.77", captured_prompts[0])
+            self.assertIn("RAG Probe User", captured_prompts[0])
+            self.assertNotIn("sk-dummy-test-key", captured_prompts[0])
+
+            # Deterministic fallback when all LLM providers fail
+            with patch("gform.admin_rag._invoke_single_provider", side_effect=AIProviderError("offline")):
+                fb = answer_admin_rag(
+                    question="How does presence_overview work in auth.py?",
+                    auth_manager=auth,
+                    sql_store=store,
+                    project_root=ROOT,
+                    scope="code",
+                )
+            self.assertTrue(fb["ok"])
+            self.assertFalse(fb["is_ai"])
+            self.assertEqual(fb["provider"], "local_rag")
+            self.assertTrue(any(s["kind"] == "code" for s in fb["sources"]))
+
 
 if __name__ == "__main__":
     unittest.main()

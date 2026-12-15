@@ -86,6 +86,9 @@
           <button type="button" class="adm-tab" role="tab" id="admTabLive" aria-controls="admPanelLive" aria-selected="false" tabindex="-1" data-view="live">
             Live <span id="liveCount" class="adm-count adm-count-live">0</span>
           </button>
+          <button type="button" class="adm-tab" role="tab" id="admTabAssistant" aria-controls="admPanelAssistant" aria-selected="false" tabindex="-1" data-view="assistant">
+            RAG AI
+          </button>
         </div>
 
         <section id="admPanelKeys" class="adm-panel" role="tabpanel" aria-labelledby="admTabKeys">
@@ -156,6 +159,50 @@
           </div>
           <div id="liveList" class="adm-list"></div>
           <p class="micro-note live-note">A tab counts as online if it checked in within the last 45 seconds and hasn't closed.</p>
+        </section>
+
+        <section id="admPanelAssistant" class="adm-panel hidden" role="tabpanel" aria-labelledby="admTabAssistant">
+          <div class="rag-head">
+            <div class="segmented adm-filter" id="assistantScopes" role="group" aria-label="RAG retrieval scope">
+              <button type="button" class="text-chip active" data-scope="all" aria-pressed="true">All data</button>
+              <button type="button" class="text-chip" data-scope="keys" aria-pressed="false">Keys</button>
+              <button type="button" class="text-chip" data-scope="audit" aria-pressed="false">Audit</button>
+              <button type="button" class="text-chip" data-scope="live" aria-pressed="false">Live</button>
+              <button type="button" class="text-chip" data-scope="code" aria-pressed="false">Codebase</button>
+            </div>
+            <div class="rag-meta-row">
+              <span id="assistantCorpusMeta" class="micro-note mono">0 keys · 0 logs · 0 online</span>
+              <button type="button" id="assistantClearBtn" class="link-btn">Clear chat</button>
+            </div>
+          </div>
+
+          <div class="rag-prompts" role="group" aria-label="Technical starter prompts">
+            <button type="button" class="text-chip" data-rag-prompt="Summarize recent errors, failed runs, and blocked forms with exact key prefixes and details.">Errors &amp; failures</button>
+            <button type="button" class="text-chip" data-rag-prompt="Which keys have IP mismatch alerts, suspicious multi-IP behavior, or near-exhausted quotas?">IP alerts &amp; quotas</button>
+            <button type="button" class="text-chip" data-rag-prompt="Give a live status report on online tabs, running jobs, storage backend, and AI configuration.">Live &amp; config health</button>
+            <button type="button" class="text-chip" data-rag-prompt="Explain how access_keys quota deduction, IP locking, and presence heartbeats work in the codebase.">Architecture &amp; code</button>
+          </div>
+
+          <div id="assistantMessages" class="rag-thread" aria-live="polite">
+            <div class="rag-msg is-assistant">
+              <div class="rag-msg-head">
+                <span class="rag-role">Admin RAG</span>
+                <span class="micro-note">Indexed: Keys · Audit · Presence · Code</span>
+              </div>
+              <div class="rag-msg-body">
+                Ask any technical, security, or operational question. I retrieve live SQL telemetry, access key records, audit logs, active sessions, and repository source files per query.
+              </div>
+            </div>
+          </div>
+
+          <form id="assistantForm" class="rag-composer">
+            <textarea
+              id="assistantInput"
+              rows="2"
+              placeholder="Ask about audit errors, IP mismatches, key quotas, Turso/SQLite, or endpoints..."
+            ></textarea>
+            <button type="submit" id="assistantSendBtn" class="btn btn-primary">Ask</button>
+          </form>
         </section>
 
         <div class="adm-foot">
