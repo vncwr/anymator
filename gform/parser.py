@@ -302,9 +302,10 @@ def parse_form_html(
             continue
         item_type = item[3]
         if item_type == RawItemType.SECTION_HEADER:
-            if raw_pages or cur_items:
-                raw_pages.append((cur_section_id, cur_title, cur_desc, cur_next_raw, cur_items))
-                cur_items = []
+            # Every Google Forms SECTION_HEADER (type 8) starts a new page after Page 0 (even when Page 0
+            # is an intro/cover letter with 0 questions), so always flush the preceding page to keep pageHistory exact.
+            raw_pages.append((cur_section_id, cur_title, cur_desc, cur_next_raw, cur_items))
+            cur_items = []
             cur_section_id = item[0] if isinstance(item[0], int) else None
             cur_title = _clean_text(item[1]) or f"Section {len(raw_pages) + 1}"
             cur_desc = _clean_text(item[2]) or None

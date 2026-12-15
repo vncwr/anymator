@@ -1899,6 +1899,53 @@ class TestAuthAdminAndVercel(unittest.TestCase):
             self.assertEqual(fb["provider"], "local_rag")
             self.assertTrue(any(s["kind"] == "code" for s in fb["sources"]))
 
+    def test_leading_section_header_preserves_empty_cover_page_and_page_history(self) -> None:
+        raw_items = [
+            [1695607713, "Part I. Respondent Profile", None, 8, None, None],
+            [101, "Program/Course", None, 0, [[868306081, None, 1]]],
+            [102, "Year level", None, 2, [[778741098, [["1st Year"], ["2nd Year"]], 1]]],
+        ]
+        data = [
+            None,
+            [
+                "LETTER TO THE RESPONDENT",
+                raw_items,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "Campus Cyber Survey",
+            ],
+            None,
+            "Campus Cyber Survey",
+        ]
+        schema = parse_form_html(
+            "https://docs.google.com/forms/d/e/cover/viewform",
+            "https://docs.google.com/forms/d/e/cover/viewform",
+            _wrap_fb_html(data),
+        )
+        self.assertEqual(len(schema.pages), 2)
+        self.assertEqual(schema.pages[0].index, 0)
+        self.assertEqual(len(schema.pages[0].fields), 0)
+        self.assertEqual(schema.pages[0].default_next_page, 1)
+        self.assertEqual(schema.pages[1].index, 1)
+        self.assertEqual(schema.pages[1].title, "Part I. Respondent Profile")
+        self.assertEqual(len(schema.pages[1].fields), 2)
+        self.assertEqual(schema.pages[1].default_next_page, -1)
+
+        tuples, readable, visited = build_submission_payload(
+            schema,
+            {"entry.868306081": "BSCS", "entry.778741098": "2nd Year"},
+        )
+        self.assertEqual(visited, [0, 1])
+        kv = dict(tuples)
+        self.assertEqual(kv["pageHistory"], "0,1")
+        self.assertEqual(kv["entry.868306081"], "BSCS")
+        self.assertEqual(kv["entry.778741098"], "2nd Year")
+        self.assertEqual(readable["Program/Course"], "BSCS")
+
 
 if __name__ == "__main__":
     unittest.main()
